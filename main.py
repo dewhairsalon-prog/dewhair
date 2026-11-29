@@ -15,7 +15,7 @@ from flask import (
 )
 
 app = Flask(__name__)
-APP_BUILD_VERSION = "2026-11-20-v13"  # 每次交付新文件都手动改一下这行，方便部署后一眼确认版本对不对
+APP_BUILD_VERSION = "2026-11-20-v14"  # 每次交付新文件都手动改一下这行，方便部署后一眼确认版本对不对
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(32))
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "123456")
 
@@ -52,7 +52,7 @@ def close_db_connection(exception=None):
         except Exception:
             pass
 
-SCHEMA_VERSION = "2"  # 每次改动数据库结构（新增表/字段）时手动加 1，才会触发下面完整的建表流程重跑一次
+SCHEMA_VERSION = "3"  # 每次改动数据库结构（新增表/字段）时手动加 1，才会触发下面完整的建表流程重跑一次
 
 def init_db():
     # 快速检查：如果数据库已经初始化过同一版本的结构，直接跳过下面一大串建表/加字段的 SQL，
@@ -148,6 +148,8 @@ def init_db():
             # 单项目折扣：记录每个项目的原价与折扣金额（旧订单这两栏为空，单据上按「没有折扣」显示）
             cursor.execute("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS original_price DOUBLE PRECISION")
             cursor.execute("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS item_discount DOUBLE PRECISION DEFAULT 0.0")
+            cursor.execute("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS price_adjusted BOOLEAN DEFAULT FALSE")
+            cursor.execute("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS item_note TEXT DEFAULT ''")
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS appointments (
                     id SERIAL PRIMARY KEY,
@@ -2294,6 +2296,27 @@ def admin_appointment_whatsapp(id):
     wa_url = f"https://api.whatsapp.com/send?phone={phone}&text={urllib.parse.quote(msg)}"
     return redirect(wa_url)
 
+CREDIT_PAY_METHOD = "Credit Balance Deduct"
+
+def pay_bucket_key(payment):
+    """把支付方式归类。Credit Balance Deduct 是用储值余额抵扣，钱在顾客充值那一单已经收过了，所以要和现金/刷卡/TNG 分开算"""
+    if payment == CREDIT_PAY_METHOD:
+        return "credit"
+    if payment == "Cash":
+        return "cash"
+    if payment == "Credit Card":
+        return "card"
+    if payment == "TNG / QRPay":
+        return "tng"
+    return "other"
+
+def empty_pay_bucket():
+    return {"cash": 0.0, "card": 0.0, "tng": 0.0, "other": 0.0, "credit": 0.0, "received": 0.0}
+
+def finalize_pay_bucket(b):
+    b["received"] = round(b["cash"] + b["card"] + b["tng"] + b["other"], 2)
+    return b
+
 @app.route("/admin/orders")
 @admin_required
 def admin_orders():
@@ -2322,15 +2345,22 @@ def admin_orders():
 
             today_str = get_current_date()
             month_prefix = today_str[:7]
-            cursor.execute("SELECT COALESCE(SUM(total_amount),0) as total, COUNT(*) as cnt FROM orders WHERE status = 'NORMAL' AND created_at LIKE %s", (f"{today_str}%",))
+            summary_sql = """
+                SELECT COALESCE(SUM(CASE WHEN payment_details = 'Credit Balance Deduct' THEN 0 ELSE total_amount END), 0) as received,
+                       COALESCE(SUM(CASE WHEN payment_details = 'Credit Balance Deduct' THEN total_amount ELSE 0 END), 0) as credit_used,
+                       COUNT(*) as cnt
+                FROM orders WHERE status = 'NORMAL' AND created_at LIKE %s
+            """
+            cursor.execute(summary_sql, (f"{today_str}%",))
             today_summary = cursor.fetchone()
-            cursor.execute("SELECT COALESCE(SUM(total_amount),0) as total, COUNT(*) as cnt FROM orders WHERE status = 'NORMAL' AND created_at LIKE %s", (f"{month_prefix}%",))
+            cursor.execute(summary_sql, (f"{month_prefix}%",))
             month_summary = cursor.fetchone()
 
-        filtered_total = sum(o["total_amount"] for o in orders if o["status"] == "NORMAL")
-        filtered_count = sum(1 for o in orders if o["status"] == "NORMAL")
+        filtered_pay = empty_pay_bucket()
+        filtered_count = 0
 
         # 按月份分组，月份里再按天分组（orders 已经按时间倒序排列，顺序分组即可保持从新到旧）
+        # 每个分组都把「实收（现金/刷卡/TNG）」和「Credit 扣款」分开统计，不用再一笔笔自己算
         order_month_groups = []
         om_lookup = {}
         od_lookup = {}
@@ -2338,37 +2368,50 @@ def admin_orders():
             month_key = o["created_at"][:7]
             day_key = o["created_at"][:10]
             if month_key not in om_lookup:
-                group = {"month": month_key, "days": [], "total": 0.0, "count": 0}
+                group = {"month": month_key, "days": [], "pay": empty_pay_bucket(), "count": 0}
                 om_lookup[month_key] = group
                 order_month_groups.append(group)
             g = om_lookup[month_key]
             if day_key not in od_lookup:
-                day_group = {"day": day_key, "orders": [], "total": 0.0, "count": 0}
+                day_group = {"day": day_key, "orders": [], "pay": empty_pay_bucket(), "count": 0}
                 od_lookup[day_key] = day_group
                 g["days"].append(day_group)
             dg = od_lookup[day_key]
             dg["orders"].append(o)
             if o["status"] == "NORMAL":
-                dg["total"] += o["total_amount"]
+                key = pay_bucket_key(o["payment_details"])
+                amt = o["total_amount"]
+                dg["pay"][key] += amt
+                g["pay"][key] += amt
+                filtered_pay[key] += amt
                 dg["count"] += 1
-                g["total"] += o["total_amount"]
                 g["count"] += 1
+                filtered_count += 1
+        for g in order_month_groups:
+            finalize_pay_bucket(g["pay"])
+            for dg in g["days"]:
+                finalize_pay_bucket(dg["pay"])
+        finalize_pay_bucket(filtered_pay)
         
     return render_template_string(LAYOUT_TEMPLATE.replace("{% block content %}{% endblock %}", """
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
             <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
-                <div class="text-xs font-semibold text-gray-400 mb-1">今天营业额</div>
-                <div class="text-2xl font-extrabold text-gray-900">RM {{ "%.2f"|format(today_summary.total) }}</div>
+                <div class="text-xs font-semibold text-gray-400 mb-1">今天实收（现金 / 刷卡 / TNG）</div>
+                <div class="text-2xl font-extrabold text-gray-900">RM {{ "%.2f"|format(today_summary.received) }}</div>
+                <div class="text-xs font-bold text-purple-600 mt-1">💎 Credit 扣款 RM {{ "%.2f"|format(today_summary.credit_used) }}（另计，不是新收入）</div>
                 <div class="text-xs text-gray-400 mt-1">{{ today_summary.cnt }} 笔订单</div>
             </div>
             <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
-                <div class="text-xs font-semibold text-gray-400 mb-1">本月营业额</div>
-                <div class="text-2xl font-extrabold text-gray-900">RM {{ "%.2f"|format(month_summary.total) }}</div>
+                <div class="text-xs font-semibold text-gray-400 mb-1">本月实收（现金 / 刷卡 / TNG）</div>
+                <div class="text-2xl font-extrabold text-gray-900">RM {{ "%.2f"|format(month_summary.received) }}</div>
+                <div class="text-xs font-bold text-purple-600 mt-1">💎 Credit 扣款 RM {{ "%.2f"|format(month_summary.credit_used) }}（另计，不是新收入）</div>
                 <div class="text-xs text-gray-400 mt-1">{{ month_summary.cnt }} 笔订单</div>
             </div>
             <div class="bg-indigo-50 rounded-2xl border border-indigo-100 p-5">
-                <div class="text-xs font-semibold text-indigo-400 mb-1">当前筛选结果合计</div>
-                <div class="text-2xl font-extrabold text-indigo-700">RM {{ "%.2f"|format(filtered_total) }}</div>
+                <div class="text-xs font-semibold text-indigo-400 mb-1">当前筛选结果 实收合计</div>
+                <div class="text-2xl font-extrabold text-indigo-700">RM {{ "%.2f"|format(filtered_pay.received) }}</div>
+                <div class="text-xs text-indigo-500 mt-1">现金 {{ "%.2f"|format(filtered_pay.cash) }} · 刷卡 {{ "%.2f"|format(filtered_pay.card) }} · TNG {{ "%.2f"|format(filtered_pay.tng) }}{% if filtered_pay.other > 0 %} · 其他 {{ "%.2f"|format(filtered_pay.other) }}{% endif %}</div>
+                <div class="text-xs font-bold text-purple-600 mt-1">💎 Credit 扣款 RM {{ "%.2f"|format(filtered_pay.credit) }}（另计）</div>
                 <div class="text-xs text-indigo-400 mt-1">{{ filtered_count }} 笔订单（不含已作废）</div>
             </div>
         </div>
@@ -2388,9 +2431,9 @@ def admin_orders():
             
             {% for g in order_month_groups %}
             <details class="border border-gray-100 rounded-xl overflow-hidden" {% if loop.first %}open{% endif %}>
-                <summary class="cursor-pointer bg-gray-50 px-4 py-3 flex justify-between items-center font-bold text-gray-800 hover:bg-gray-100">
+                <summary class="cursor-pointer bg-gray-50 px-4 py-3 flex flex-wrap justify-between items-center gap-2 font-bold text-gray-800 hover:bg-gray-100">
                     <span>{{ g.month }}</span>
-                    <span class="text-sm font-normal text-gray-500">{{ g.count }} 笔 · <span class="text-green-600 font-bold">RM {{ "%.2f"|format(g.total) }}</span></span>
+                    <span class="text-sm font-normal text-gray-500">{{ g.count }} 笔 · 实收 <span class="text-green-600 font-bold">RM {{ "%.2f"|format(g.pay.received) }}</span> · <span class="text-purple-600 font-bold">💎 Credit 扣款 RM {{ "%.2f"|format(g.pay.credit) }}</span></span>
                 </summary>
                 <table class="w-full text-left border-collapse">
                     <thead>
@@ -2408,7 +2451,9 @@ def admin_orders():
                         {% for dg in g.days %}
                         <tr class="bg-indigo-50">
                             <td colspan="7" class="px-2 py-1.5 text-xs font-bold text-indigo-700">
-                                📅 {{ dg.day }} — {{ dg.count }} 笔 · RM {{ "%.2f"|format(dg.total) }}
+                                📅 {{ dg.day }} — {{ dg.count }} 笔 · 实收 RM {{ "%.2f"|format(dg.pay.received) }}
+                                <span class="font-normal text-indigo-500">（现金 {{ "%.2f"|format(dg.pay.cash) }} · 刷卡 {{ "%.2f"|format(dg.pay.card) }} · TNG {{ "%.2f"|format(dg.pay.tng) }}{% if dg.pay.other > 0 %} · 其他 {{ "%.2f"|format(dg.pay.other) }}{% endif %}）</span>
+                                · <span class="text-purple-600">💎 Credit 扣款 RM {{ "%.2f"|format(dg.pay.credit) }}</span>
                             </td>
                         </tr>
                         {% for order in dg.orders %}
@@ -2418,8 +2463,12 @@ def admin_orders():
                             </td>
                             <td class="p-2">{{ order.created_at }}</td>
                             <td class="p-2">{{ order.customer_name }} ({{ order.customer_phone }})</td>
-                            <td class="p-2 font-bold">RM {{ "%.2f"|format(order.total_amount) }}</td>
-                            <td class="p-2 font-bold">{% if order.status == 'VOID' %}<span class="text-red-600">【已作废】</span>{% else %}{{ order.payment_details }}{% endif %}</td>
+                            <td class="p-2 font-bold {% if order.status != 'VOID' and order.payment_details == 'Credit Balance Deduct' %}text-purple-600{% endif %}">RM {{ "%.2f"|format(order.total_amount) }}</td>
+                            <td class="p-2 font-bold">
+                                {% if order.status == 'VOID' %}<span class="text-red-600">【已作废】</span>
+                                {% elif order.payment_details == 'Credit Balance Deduct' %}<span class="bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full text-xs">💎 Credit 扣款</span>
+                                {% else %}{{ order.payment_details }}{% endif %}
+                            </td>
                             <td class="p-2">
                                 <form action="/admin/order/remark/{{ order.id }}" method="POST" class="flex gap-1 items-center">
                                     <input type="text" name="remark" value="{{ order.remark or '' }}" placeholder="备注..." class="border rounded px-2 py-1 text-xs w-32">
@@ -2445,7 +2494,7 @@ def admin_orders():
             <p class="p-6 text-center text-gray-400">没有找到相关历史订单</p>
             {% endfor %}
         </div>
-    """), orders=orders, search_q=search_q, date_q=date_q, today_summary=today_summary, month_summary=month_summary, filtered_total=filtered_total, filtered_count=filtered_count, order_month_groups=order_month_groups)
+    """), orders=orders, search_q=search_q, date_q=date_q, today_summary=today_summary, month_summary=month_summary, filtered_pay=filtered_pay, filtered_count=filtered_count, order_month_groups=order_month_groups)
 
 @app.route("/admin/order/remark/<int:id>", methods=["POST"])
 @admin_required
@@ -2458,30 +2507,40 @@ def update_order_remark(id):
     return redirect(url_for("admin_orders"))
 
 def prepare_receipt_data(order, items):
-    """给单据算好每个项目的原价/折扣，以及汇总数字。旧订单没有原价记录，就当作没折扣。"""
+    """给单据算好每个项目的原价/折扣/加减价，以及汇总数字。旧订单没有原价记录，就当作没折扣。
+    折扣(discount)：用折扣功能打的折；调价(adjust)：收银时直接改了这个项目的收费（比原价低如 Deposit，或比原价高）"""
     items_original = 0.0
     items_after = 0.0
+    discount_total = 0.0
+    adjust_total = 0.0
     for it in items:
         price = float(it["price"])
         orig = it.get("original_price")
         orig = float(orig) if orig is not None else price
-        if orig < price:
-            orig = price
+        diff = round(orig - price, 2)  # 正数=比原价少收，负数=比原价多收
+        adjusted = bool(it.get("price_adjusted"))
         it["orig_display"] = orig
-        it["disc_display"] = round(orig - price, 2)
+        it["disc_display"] = diff
+        it["adjusted"] = adjusted
+        it["note_display"] = (it.get("item_note") or "").strip()
         items_original += orig
         items_after += price
+        if adjusted:
+            adjust_total += diff
+        else:
+            discount_total += diff
     order_disc = float(order.get("discount_amount") or 0)
     adjustment = round(float(order["total_amount"]) - (items_after - order_disc), 2)
     return {
         "items_original": round(items_original, 2),
-        "items_discount": round(items_original - items_after, 2),
+        "items_discount": round(discount_total, 2),
+        "items_adjust": round(adjust_total, 2),
         "order_discount": order_disc,
         "adjustment": adjustment if abs(adjustment) >= 0.01 else 0.0,  # 实收金额手动改过时的差额
     }
 
 def build_receipt_pdf(order, items):
-    """用 reportlab 生成 PDF 收据：每项原价/折扣/折后价，汇总，Remark 放最底（不含员工佣金，只显示员工名字）"""
+    """用 reportlab 生成 PDF 收据：每项原价/折扣或调价/最终价，汇总，Remark 放最底（不含员工佣金，只显示员工名字）"""
     from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
     from reportlab.lib.units import mm
@@ -2508,22 +2567,30 @@ def build_receipt_pdf(order, items):
         Spacer(1, 14),
     ]
 
-    table_data = [["Item", "Staff", "Original", "Discount", "Price"]]
+    table_data = [["Item", "Staff", "Original", "Disc. / Adj.", "Price"]]
     for item in items:
         staff_names = ", ".join(c["staff_name"] for c in item.get("collaborators", [])) or (item.get("staff_name") or "-")
-        disc = item["disc_display"]
+        diff = item["disc_display"]
+        if abs(diff) < 0.005:
+            diff_txt = "-"
+        elif item["adjusted"]:
+            diff_txt = f"Adj -{diff:.2f}" if diff > 0 else f"Adj +{abs(diff):.2f}"
+        else:
+            diff_txt = f"-{diff:.2f}"
+        name_txt = item["item_name"] + (f"\n({item['note_display']})" if item["note_display"] else "")
         table_data.append([
-            item["item_name"], staff_names,
+            name_txt, staff_names,
             f"{item['orig_display']:.2f}",
-            f"-{disc:.2f}" if disc > 0 else "-",
+            diff_txt,
             f"{item['price']:.2f}",
         ])
-    tbl = Table(table_data, colWidths=[55*mm, 40*mm, 25*mm, 25*mm, 25*mm])
+    tbl = Table(table_data, colWidths=[55*mm, 38*mm, 24*mm, 28*mm, 25*mm])
     tbl.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#f3f4f6')),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('LINEBELOW', (0, 0), (-1, -1), 0.25, colors.lightgrey),
         ('ALIGN', (2, 0), (-1, -1), 'RIGHT'),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('TEXTCOLOR', (3, 1), (3, -1), colors.HexColor('#dc2626')),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
         ('TOPPADDING', (0, 0), (-1, -1), 6),
@@ -2534,6 +2601,9 @@ def build_receipt_pdf(order, items):
     rows = [["Original Total", f"RM {summary['items_original']:.2f}"]]
     if summary["items_discount"] > 0:
         rows.append(["Item Discounts", f"- RM {summary['items_discount']:.2f}"])
+    if abs(summary["items_adjust"]) >= 0.01:
+        sign = "-" if summary["items_adjust"] > 0 else "+"
+        rows.append(["Price Adjustments", f"{sign} RM {abs(summary['items_adjust']):.2f}"])
     if summary["order_discount"] > 0:
         label = "Order Discount"
         if (order.get("discount_type") or "percent") != "fixed":
@@ -2618,15 +2688,21 @@ def admin_order_whatsapp(id):
     summary = prepare_receipt_data(order, items)
     lines = []
     for item in items:
-        if item["disc_display"] > 0:
-            lines.append(f"- {item['item_name']}: RM {item['orig_display']:.2f} → RM {item['price']:.2f} (-RM {item['disc_display']:.2f})")
+        name = item['item_name'] + (f" ({item['note_display']})" if item["note_display"] else "")
+        diff = item["disc_display"]
+        if abs(diff) < 0.005:
+            lines.append(f"- {name}: RM {item['price']:.2f}")
+        elif item["adjusted"]:
+            lines.append(f"- {name}: RM {item['price']:.2f} (item price RM {item['orig_display']:.2f})")
         else:
-            lines.append(f"- {item['item_name']}: RM {item['price']:.2f}")
+            lines.append(f"- {name}: RM {item['orig_display']:.2f} → RM {item['price']:.2f} (-RM {diff:.2f})")
     items_str = "\n".join(lines)
 
     sum_str = f"Original Total: RM {summary['items_original']:.2f}\n"
     if summary["items_discount"] > 0:
         sum_str += f"Item Discounts: -RM {summary['items_discount']:.2f}\n"
+    if abs(summary["items_adjust"]) >= 0.01:
+        sum_str += f"Price Adjustments: {'-' if summary['items_adjust'] > 0 else '+'}RM {abs(summary['items_adjust']):.2f}\n"
     if summary["order_discount"] > 0:
         sum_str += f"Order Discount: -RM {summary['order_discount']:.2f}\n"
     if summary["adjustment"]:
@@ -2697,14 +2773,14 @@ def admin_order_invoice(id):
                         <th style="text-align:left;padding:7px;">Item</th>
                         <th style="text-align:left;padding:7px;">Staff</th>
                         <th style="text-align:right;padding:7px;">Original</th>
-                        <th style="text-align:right;padding:7px;">Discount</th>
+                        <th style="text-align:right;padding:7px;">Disc. / Adj.</th>
                         <th style="text-align:right;padding:7px;">Price</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for item in items %}
                     <tr style="border-bottom:1px solid #eee;">
-                        <td style="padding:7px;">{{ item.item_name }}</td>
+                        <td style="padding:7px;">{{ item.item_name }}{% if item.note_display %}<div style="font-size:11px;color:#b45309;">{{ item.note_display }}</div>{% endif %}</td>
                         <td style="padding:7px;color:#4f46e5;">
                             {% if item.collaborators %}{% for c in item.collaborators %}<div>{{ c.staff_name }}</div>{% endfor %}
                             {% elif item.staff_name %}<div>{{ item.staff_name }}</div>
@@ -2712,8 +2788,10 @@ def admin_order_invoice(id):
                         </td>
                         <td style="text-align:right;padding:7px;color:#6b7280;">{{ "%.2f"|format(item.orig_display) }}</td>
                         <td style="text-align:right;padding:7px;color:#dc2626;">
-                            {% if item.disc_display > 0 %}-{{ "%.2f"|format(item.disc_display) }}
-                            <div style="font-size:10px;">({{ "%.0f"|format(item.disc_display / item.orig_display * 100) }}% off)</div>
+                            {% if item.disc_display > 0.004 %}
+                                {% if item.adjusted %}Adj. -{{ "%.2f"|format(item.disc_display) }}
+                                {% else %}-{{ "%.2f"|format(item.disc_display) }}<div style="font-size:10px;">({{ "%.0f"|format(item.disc_display / item.orig_display * 100) }}% off)</div>{% endif %}
+                            {% elif item.disc_display < -0.004 %}<span style="color:#d97706;">Adj. +{{ "%.2f"|format(item.disc_display|abs) }}</span>
                             {% else %}-{% endif %}
                         </td>
                         <td style="text-align:right;padding:7px;font-weight:bold;">{{ "%.2f"|format(item.price) }}</td>
@@ -2726,6 +2804,9 @@ def admin_order_invoice(id):
                 <div style="display:flex;justify-content:space-between;padding:3px 0;color:#6b7280;"><span>Original Total</span><span>RM {{ "%.2f"|format(summary.items_original) }}</span></div>
                 {% if summary.items_discount > 0 %}
                 <div style="display:flex;justify-content:space-between;padding:3px 0;color:#dc2626;"><span>Item Discounts</span><span>- RM {{ "%.2f"|format(summary.items_discount) }}</span></div>
+                {% endif %}
+                {% if summary.items_adjust|abs >= 0.01 %}
+                <div style="display:flex;justify-content:space-between;padding:3px 0;color:#d97706;"><span>Price Adjustments</span><span>{{ '-' if summary.items_adjust > 0 else '+' }} RM {{ "%.2f"|format(summary.items_adjust|abs) }}</span></div>
                 {% endif %}
                 {% if summary.order_discount > 0 %}
                 <div style="display:flex;justify-content:space-between;padding:3px 0;color:#dc2626;">
@@ -2801,8 +2882,11 @@ def admin_reports():
             now_dt = datetime.now(MY_TZ)
             range_start = (now_dt - timedelta(days=89)).strftime("%Y-%m-%d")
             # 一次性按天汇总最近 90 天的订单数据，避免 90 次单独查询
+            # 「实收」= 现金/刷卡/TNG；「Credit 扣款」= 用储值余额抵扣的单（钱在充值时已经算过，所以分开列）
             cursor.execute("""
-                SELECT LEFT(created_at, 10) as day_str, COUNT(id) as cnt, SUM(total_amount) as total
+                SELECT LEFT(created_at, 10) as day_str, COUNT(id) as cnt,
+                       SUM(CASE WHEN payment_details = 'Credit Balance Deduct' THEN 0 ELSE total_amount END) as received,
+                       SUM(CASE WHEN payment_details = 'Credit Balance Deduct' THEN total_amount ELSE 0 END) as credit_used
                 FROM orders
                 WHERE status = 'NORMAL' AND created_at >= %s
                 GROUP BY LEFT(created_at, 10)
@@ -2813,8 +2897,9 @@ def admin_reports():
                 d_str = d.strftime("%Y-%m-%d")
                 row = day_map.get(d_str)
                 cnt = row["cnt"] if row and row["cnt"] else 0
-                total = row["total"] if row and row["total"] else 0.0
-                days_data.append({"date_str": d_str, "count": cnt, "total": total})
+                received = row["received"] if row and row["received"] else 0.0
+                credit_used = row["credit_used"] if row and row["credit_used"] else 0.0
+                days_data.append({"date_str": d_str, "count": cnt, "received": received, "credit_used": credit_used})
 
     # 按月份分组，每个月一个可折叠区块，带当月小计
     month_groups = []
@@ -2822,29 +2907,32 @@ def admin_reports():
     for d in days_data:
         month_key = d["date_str"][:7]
         if month_key not in month_lookup:
-            group = {"month": month_key, "days": [], "total": 0.0, "count": 0}
+            group = {"month": month_key, "days": [], "received": 0.0, "credit_used": 0.0, "count": 0}
             month_lookup[month_key] = group
             month_groups.append(group)
         g = month_lookup[month_key]
         g["days"].append(d)
-        g["total"] += d["total"]
+        g["received"] += d["received"]
+        g["credit_used"] += d["credit_used"]
         g["count"] += d["count"]
 
     return render_template_string(LAYOUT_TEMPLATE.replace("{% block content %}{% endblock %}", """
         <div class="bg-white p-6 rounded shadow space-y-3">
             <h2 class="text-xl font-bold text-indigo-600">📊 最近 90 天营业报表（按月分组）</h2>
+            <p class="text-xs text-gray-500">「实收」是现金 / 刷卡 / TNG 实际收到的钱；「Credit 扣款」是顾客用储值余额抵扣的单，钱在充值那天已经算过，所以单独列出来，不要跟实收加在一起。</p>
             {% for g in month_groups %}
             <details class="border border-gray-100 rounded-xl overflow-hidden" {% if loop.first %}open{% endif %}>
-                <summary class="cursor-pointer bg-gray-50 px-4 py-3 flex justify-between items-center font-bold text-gray-800 hover:bg-gray-100">
+                <summary class="cursor-pointer bg-gray-50 px-4 py-3 flex flex-wrap justify-between items-center gap-2 font-bold text-gray-800 hover:bg-gray-100">
                     <span>{{ g.month }}</span>
-                    <span class="text-sm font-normal text-gray-500">{{ g.count }} 单 · <span class="text-green-600 font-bold">RM {{ "%.2f"|format(g.total) }}</span></span>
+                    <span class="text-sm font-normal text-gray-500">{{ g.count }} 单 · 实收 <span class="text-green-600 font-bold">RM {{ "%.2f"|format(g.received) }}</span> · <span class="text-purple-600 font-bold">💎 Credit 扣款 RM {{ "%.2f"|format(g.credit_used) }}</span></span>
                 </summary>
                 <table class="w-full text-left border-collapse">
                     <thead>
                         <tr class="border-b bg-gray-50 text-xs text-gray-400">
                             <th class="p-2">日期</th>
                             <th class="p-2">完成订单数</th>
-                            <th class="p-2">营业额 (RM)</th>
+                            <th class="p-2">实收 (RM)</th>
+                            <th class="p-2">💎 Credit 扣款 (RM)</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -2852,7 +2940,8 @@ def admin_reports():
                         <tr class="border-b hover:bg-gray-50">
                             <td class="p-2 font-bold">{{ d.date_str }}</td>
                             <td class="p-2">{{ d.count }} 单</td>
-                            <td class="p-2 font-bold text-green-600">RM {{ "%.2f"|format(d.total) }}</td>
+                            <td class="p-2 font-bold text-green-600">RM {{ "%.2f"|format(d.received) }}</td>
+                            <td class="p-2 font-bold text-purple-600">RM {{ "%.2f"|format(d.credit_used) }}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -3167,23 +3256,29 @@ def admin_pos():
                 <h3 class="text-lg font-bold mb-1 text-indigo-600">编辑这个项目</h3>
                 <p id="modal_item_name" class="text-sm font-medium text-gray-700 mb-3"></p>
 
-                <div class="mb-4 bg-amber-50 border border-amber-100 rounded-lg p-3">
-                    <div class="flex items-center justify-between mb-2">
-                        <label class="text-xs font-bold text-gray-700">这个项目的折扣</label>
+                <div class="mb-4 bg-amber-50 border border-amber-100 rounded-lg p-3 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <label class="text-xs font-bold text-gray-700">价格 / 折扣</label>
                         <span class="text-[10px] text-gray-400">原价 RM <span id="modal_original_price">0.00</span></span>
                     </div>
-                    <div class="flex items-center gap-2 mb-2">
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs text-gray-600 font-semibold w-10">折扣</span>
                         <select id="modal_disc_type" onchange="onItemDiscountEdited()" class="border border-amber-200 rounded-lg p-1.5 text-sm">
                             <option value="percent">%</option>
                             <option value="fixed">RM</option>
                         </select>
-                        <input type="number" id="modal_disc_value" min="0" step="0.01" value="0" oninput="onItemDiscountEdited()" class="w-24 border-2 border-amber-200 rounded-lg p-1.5 text-right font-bold text-amber-700">
-                        <button type="button" onclick="resetItemDiscount()" class="text-xs text-indigo-600 underline font-bold">清除折扣</button>
+                        <input type="number" id="modal_disc_value" step="0.01" value="0" oninput="onItemDiscountEdited()" class="w-24 border-2 border-amber-200 rounded-lg p-1.5 text-right font-bold text-amber-700">
+                        <button type="button" onclick="resetItemDiscount()" class="text-xs text-indigo-600 underline font-bold">恢复原价</button>
                     </div>
-                    <div class="flex items-center gap-1 text-sm">
-                        <span class="text-gray-600 font-semibold">折后价 RM</span>
-                        <input type="number" id="modal_item_price" step="0.01" min="0" onchange="onItemPriceEdited()" class="w-28 border border-gray-200 rounded-lg p-1.5 text-right font-bold">
-                        <span class="text-[10px] text-gray-400">（也可直接改折后价）</span>
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs text-gray-600 font-semibold w-10">收费</span>
+                        <span class="text-amber-700 font-bold text-sm">RM</span>
+                        <input type="number" id="modal_item_price" step="0.01" min="0" onchange="onItemPriceEdited()" class="w-28 border-2 border-amber-300 rounded-lg p-1.5 text-right font-bold">
+                    </div>
+                    <p class="text-[10px] text-gray-400">「收费」可以直接改成任何金额：比原价低（如 Deposit 只收 50）或比原价高（如收 100）都可以。</p>
+                    <div>
+                        <label class="block text-xs font-semibold text-gray-600 mb-1">说明（选填，会显示在单据的项目名下面，如 Deposit）</label>
+                        <input type="text" id="modal_item_note" maxlength="100" oninput="onItemNoteEdited()" placeholder="例如: Deposit" class="w-full border border-gray-200 rounded-lg p-1.5 text-sm">
                     </div>
                 </div>
 
@@ -3346,7 +3441,7 @@ def admin_pos():
             }
 
             function addToOrder(name, price) {
-                cart.push({name, price, original_price: price, disc_type: 'percent', disc_value: 0, collaborators: []});
+                cart.push({name, price, original_price: price, disc_type: 'percent', disc_value: 0, price_adjusted: false, note: '', collaborators: []});
                 renderCart();
             }
 
@@ -3389,6 +3484,7 @@ def admin_pos():
                 document.getElementById('modal_disc_type').value = item.disc_type;
                 document.getElementById('modal_disc_value').value = item.disc_value || 0;
                 document.getElementById('modal_item_price').value = item.price.toFixed(2);
+                document.getElementById('modal_item_note').value = item.note || '';
                 if (!item.collaborators || item.collaborators.length === 0) {
                     item.collaborators = [{staff: '', commission: 0}];
                 }
@@ -3396,26 +3492,28 @@ def admin_pos():
                 document.getElementById('staffModal').classList.remove('hidden');
             }
 
+            // 用「折扣」改价：按 % 或 RM 从原价扣
             function onItemDiscountEdited() {
                 const item = cart[editingIndex];
                 if (!item) return;
                 item.disc_type = document.getElementById('modal_disc_type').value;
                 item.disc_value = parseFloat(document.getElementById('modal_disc_value').value) || 0;
+                item.price_adjusted = false;
                 applyItemDiscount(item);
                 document.getElementById('modal_item_price').value = item.price.toFixed(2);
                 recalcCollaboratorCommissions(item);
             }
 
-            // 直接改折后价 → 自动换算成「RM 固定折扣」
+            // 直接改「收费」：想收多少就是多少，可以比原价低（Deposit）也可以比原价高
             function onItemPriceEdited() {
                 const item = cart[editingIndex];
                 if (!item) return;
                 let p = parseFloat(document.getElementById('modal_item_price').value);
                 if (isNaN(p) || p < 0) p = 0;
-                if (p > item.original_price) p = item.original_price;
+                item.price = Math.round(p * 100) / 100;
+                item.price_adjusted = Math.abs(item.price - item.original_price) >= 0.005;
                 item.disc_type = 'fixed';
-                item.disc_value = Math.round((item.original_price - p) * 100) / 100;
-                applyItemDiscount(item);
+                item.disc_value = Math.round((item.original_price - item.price) * 100) / 100;
                 document.getElementById('modal_disc_type').value = 'fixed';
                 document.getElementById('modal_disc_value').value = item.disc_value;
                 document.getElementById('modal_item_price').value = item.price.toFixed(2);
@@ -3427,11 +3525,18 @@ def admin_pos():
                 if (!item) return;
                 item.disc_type = 'percent';
                 item.disc_value = 0;
+                item.price_adjusted = false;
                 document.getElementById('modal_disc_type').value = 'percent';
                 document.getElementById('modal_disc_value').value = 0;
                 applyItemDiscount(item);
                 document.getElementById('modal_item_price').value = item.price.toFixed(2);
                 recalcCollaboratorCommissions(item);
+            }
+
+            function onItemNoteEdited() {
+                const item = cart[editingIndex];
+                if (!item) return;
+                item.note = document.getElementById('modal_item_note').value;
             }
 
             function renderCollaboratorRows(collaborators) {
@@ -3522,7 +3627,7 @@ def admin_pos():
                     container.innerHTML += `
                         <div class="flex justify-between items-center py-2 border-b text-sm">
                             <div>
-                                <div class="font-bold">${item.name}</div>
+                                <div class="font-bold">${item.name}${item.note ? ' <span class="text-[10px] font-normal text-amber-600">(' + String(item.note).replace(/</g, '&lt;') + ')</span>' : ''}</div>
                                 <div class="text-xs text-gray-500">协作员工: ${staffSummary}</div>
                             </div>
                             <div class="flex items-center gap-2">
@@ -3702,11 +3807,13 @@ def checkout():
 
                     # 单项目折扣：记下原价和折扣金额，单据上才能显示「这个项目原价多少、折了多少」
                     orig_price = float(item.get("original_price") or item["price"])
-                    item_discount = max(0.0, round(orig_price - float(item["price"]), 2))
+                    item_discount = round(orig_price - float(item["price"]), 2)  # 正数=比原价少收(折扣/Deposit)，负数=比原价多收
+                    price_adjusted = bool(item.get("price_adjusted"))
+                    item_note = (item.get("note") or "").strip()[:100]
                     cursor.execute("""
-                        INSERT INTO order_items (order_id, item_name, price, original_price, item_discount, staff_name, commission) 
-                        VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
-                    """, (order_id, item["name"], item["price"], orig_price, item_discount, primary_staff, total_item_commission))
+                        INSERT INTO order_items (order_id, item_name, price, original_price, item_discount, price_adjusted, item_note, staff_name, commission) 
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+                    """, (order_id, item["name"], item["price"], orig_price, item_discount, price_adjusted, item_note, primary_staff, total_item_commission))
                     order_item_id = cursor.fetchone()["id"]
 
                     for c in collaborators:
