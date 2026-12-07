@@ -7,6 +7,9 @@ import json
 import io
 import urllib.parse
 import urllib.request
+import calendar
+import hashlib
+from markupsafe import escape
 from datetime import datetime, timedelta
 from pytz import timezone
 from functools import wraps
@@ -15,7 +18,7 @@ from flask import (
 )
 
 app = Flask(__name__)
-APP_BUILD_VERSION = "2026-11-20-v14"  # 每次交付新文件都手动改一下这行，方便部署后一眼确认版本对不对
+APP_BUILD_VERSION = "2026-11-20-v15"  # 每次交付新文件都手动改一下这行，方便部署后一眼确认版本对不对
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(32))
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "123456")
 
@@ -52,7 +55,7 @@ def close_db_connection(exception=None):
         except Exception:
             pass
 
-SCHEMA_VERSION = "3"  # 每次改动数据库结构（新增表/字段）时手动加 1，才会触发下面完整的建表流程重跑一次
+SCHEMA_VERSION = "4"  # 每次改动数据库结构（新增表/字段）时手动加 1，才会触发下面完整的建表流程重跑一次
 
 def init_db():
     # 快速检查：如果数据库已经初始化过同一版本的结构，直接跳过下面一大串建表/加字段的 SQL，
@@ -197,6 +200,63 @@ def init_db():
                 );
             """)
             
+            # 推荐奖励 + 有效期 Credit
+            cursor.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS referral_code TEXT")
+            cursor.execute("ALTER TABLE customers ADD COLUMN IF NOT EXISTS ref_cycle_start TEXT")
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_referral_code ON customers(referral_code) WHERE referral_code IS NOT NULL")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS credit_lots (
+                    id SERIAL PRIMARY KEY,
+                    customer_id INTEGER NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL,
+                    remaining DOUBLE PRECISION NOT NULL,
+                    kind TEXT NOT NULL,
+                    reason TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    order_id INTEGER,
+                    referral_id INTEGER,
+                    followup_done BOOLEAN DEFAULT FALSE,
+                    expired BOOLEAN DEFAULT FALSE,
+                    FOREIGN KEY(customer_id) REFERENCES customers(id)
+                );
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS credit_lot_usage (
+                    id SERIAL PRIMARY KEY,
+                    order_id INTEGER NOT NULL,
+                    lot_id INTEGER NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL
+                );
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS referrals (
+                    id SERIAL PRIMARY KEY,
+                    referrer_id INTEGER NOT NULL,
+                    referred_id INTEGER NOT NULL UNIQUE,
+                    status TEXT DEFAULT 'PENDING',
+                    created_at TEXT NOT NULL,
+                    rewarded_at TEXT,
+                    cycle_start TEXT,
+                    first_order_id INTEGER,
+                    reward_lot_id INTEGER,
+                    note TEXT DEFAULT '',
+                    FOREIGN KEY(referrer_id) REFERENCES customers(id),
+                    FOREIGN KEY(referred_id) REFERENCES customers(id)
+                );
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS referral_rewards (
+                    id SERIAL PRIMARY KEY,
+                    referrer_id INTEGER NOT NULL,
+                    cycle_start TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL,
+                    lot_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
+            """)
+
             cursor.execute("INSERT INTO settings (key, value) VALUES ('open_time', '10:00') ON CONFLICT (key) DO NOTHING")
             cursor.execute("INSERT INTO settings (key, value) VALUES ('close_time', '20:00') ON CONFLICT (key) DO NOTHING")
             cursor.execute("INSERT INTO settings (key, value) VALUES ('closed_weekdays', '1') ON CONFLICT (key) DO NOTHING")
@@ -346,6 +406,7 @@ LAYOUT_TEMPLATE = """
                 <a href="/admin/staff" class="hover:bg-indigo-700 px-2 py-1 rounded">员工与佣金管理</a>
                 <a href="/admin/reports" class="hover:bg-indigo-700 px-2 py-1 rounded">90天报表</a>
                 <a href="/admin/payroll" class="hover:bg-indigo-700 px-2 py-1 rounded">薪资报表</a>
+                <a href="/admin/referrals" class="hover:bg-indigo-700 px-2 py-1 rounded">🎁 推荐与Credit</a>
                 <a href="/admin/settings" class="hover:bg-indigo-700 px-2 py-1 rounded">⚙️ 设置</a>
                 <a href="/" target="_blank" class="bg-green-600 px-2 py-1 rounded hover:bg-green-700">🔗 顾客预约页面</a>
                 <a href="/admin/logout" class="bg-red-500 px-2 py-1 rounded hover:bg-red-600">退出</a>
@@ -387,6 +448,8 @@ def admin_logout():
 @app.route("/admin")
 @admin_required
 def admin_dashboard():
+    sweep_and_commit()
+    expiring_count = count_expiring_customers()
     open_time = get_setting("open_time", "10:00")
     close_time = get_setting("close_time", "20:00")
     closed_wd = get_setting("closed_weekdays", "1")
@@ -442,6 +505,9 @@ def admin_dashboard():
             staff_performance = cursor.fetchall()
         
     return render_template_string(LAYOUT_TEMPLATE.replace("{% block content %}{% endblock %}", """
+        {% if expiring_count %}
+        <a href="/admin/referrals#expiring" class="block mb-4 p-4 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 font-bold text-sm hover:bg-amber-100">⏰ 有 {{ expiring_count }} 位顾客的 Credit 即将到期，点这里去跟进 →</a>
+        {% endif %}
         <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div class="md:col-span-2 space-y-6">
                 <!-- 当月员工佣金与业绩统计 -->
@@ -644,7 +710,7 @@ def admin_dashboard():
                 document.getElementById('new_category_name').style.display = (sel.value === '__new__' || sel.value === '') ? 'block' : 'none';
             }
         </script>
-    """), services=services, stylists=stylists, holidays=holidays, open_time=open_time, close_time=close_time, closed_wd=closed_wd, current_month=current_month_prefix, staff_performance=staff_performance, existing_categories=existing_categories, slot_interval=slot_interval, max_advance_days=max_advance_days, buffer_minutes=buffer_minutes)
+    """), services=services, stylists=stylists, holidays=holidays, open_time=open_time, close_time=close_time, closed_wd=closed_wd, current_month=current_month_prefix, staff_performance=staff_performance, existing_categories=existing_categories, slot_interval=slot_interval, max_advance_days=max_advance_days, buffer_minutes=buffer_minutes, expiring_count=expiring_count)
 
 @app.route("/admin/stylist/add", methods=["POST"])
 @admin_required
@@ -1353,6 +1419,7 @@ def admin_service_reactivate(id):
 @app.route("/admin/customers")
 @admin_required
 def admin_customers():
+    sweep_and_commit()
     search_query = request.args.get("q", "").strip()
     selected_id = request.args.get("id", type=int)
     with get_db() as conn:
@@ -1385,6 +1452,9 @@ def admin_customers():
             appointments = []
             orders = []
             credit_logs = []
+            lots = []
+            ref_info = None
+            base_credit = 0.0
             if selected_id:
                 cursor.execute("SELECT * FROM customers WHERE id = %s", (selected_id,))
                 selected_customer = cursor.fetchone()
@@ -1405,6 +1475,23 @@ def admin_customers():
                     orders = cursor.fetchall()
                     cursor.execute("SELECT * FROM credit_logs WHERE customer_id = %s ORDER BY id DESC LIMIT 10", (selected_id,))
                     credit_logs = cursor.fetchall()
+                    cfg = load_ref_settings(cursor)
+                    ensure_referral_code(cursor, selected_id)
+                    ref_info = referral_overview(cursor, selected_id, cfg)
+                    ref_info["link"] = (request.host_url.rstrip('/') + "/r/" + ref_info["code"]) if ref_info["code"] else ""
+                    cursor.execute("""
+                        SELECT r.status, c.name AS referrer_name FROM referrals r
+                        JOIN customers c ON c.id = r.referrer_id WHERE r.referred_id = %s
+                    """, (selected_id,))
+                    ref_info["referred_by"] = cursor.fetchone()
+                    cursor.execute("SELECT COUNT(*) FROM orders WHERE customer_id = %s AND status = 'NORMAL'", (selected_id,))
+                    ref_info["can_set_referrer"] = (ref_info["referred_by"] is None and cursor.fetchone()["count"] == 0)
+                    cursor.execute("""
+                        SELECT * FROM credit_lots WHERE customer_id = %s AND remaining > 0.004
+                        ORDER BY (expires_at IS NULL), expires_at, id
+                    """, (selected_id,))
+                    lots = cursor.fetchall()
+                    base_credit = max(0.0, round(float(selected_customer["credits"] or 0) - sum(float(l["remaining"]) for l in lots), 2))
 
     return render_template_string(LAYOUT_TEMPLATE.replace("{% block content %}{% endblock %}", """
         {% if error %}<div class="mb-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm font-bold">⚠️ {{ error }}</div>{% endif %}
@@ -1510,13 +1597,76 @@ def admin_customers():
                         </table>
                     </div>
 
+                    <div class="bg-purple-50 border border-purple-100 rounded-xl p-4 space-y-4">
+                        <h3 class="font-bold text-purple-800 text-sm">🎁 推荐 & Credit 有效期</h3>
+
+                        <div class="text-sm text-gray-700 space-y-1">
+                            {% if ref_info.code %}
+                            <div>邀请码：<b class="font-mono">{{ ref_info.code }}</b></div>
+                            <div class="text-xs text-gray-500 break-all">邀请链接：{{ ref_info.link }}</div>
+                            {% else %}
+                            <div class="text-xs text-gray-500">邀请码：顾客第一次消费后自动生成</div>
+                            {% endif %}
+                            <div>
+                                推荐人：
+                                {% if ref_info.referred_by %}
+                                    <b>{{ ref_info.referred_by.referrer_name }}</b>
+                                    <span class="text-xs {% if ref_info.referred_by.status == 'REWARDED' %}text-green-600{% elif ref_info.referred_by.status == 'PENDING' %}text-amber-600{% else %}text-red-500{% endif %}">
+                                        （{% if ref_info.referred_by.status == 'REWARDED' %}已奖励{% elif ref_info.referred_by.status == 'PENDING' %}等首单付款{% else %}已拒绝{% endif %}）
+                                    </span>
+                                {% else %}
+                                    <span class="text-gray-400">无</span>
+                                {% endif %}
+                            </div>
+                            {% if ref_info.can_set_referrer %}
+                            <form action="/admin/customer/referrer/{{ selected_customer.id }}" method="POST" class="flex gap-2 pt-1">
+                                <input type="text" name="referrer_input" placeholder="补填推荐人邀请码或电话（仅限还没消费过的新客）" class="flex-grow border border-gray-200 rounded-lg p-2 text-xs" required>
+                                <button class="bg-purple-600 text-white px-3 py-2 rounded-lg text-xs font-bold hover:bg-purple-700">设置</button>
+                            </form>
+                            {% endif %}
+                        </div>
+
+                        {% if ref_info.code %}
+                        <div class="text-xs text-gray-700 bg-white rounded-lg p-3 space-y-1">
+                            <div class="font-bold text-purple-800">当前周期的推荐进度{% if ref_info.cycle_end %}（{{ ref_info.cycle_end }} 刷新）{% endif %}</div>
+                            <div>有效推荐：<b>{{ ref_info.joined }}</b> 位{% if ref_info.pending %} · {{ ref_info.pending }} 位等首单付款{% endif %}</div>
+                            <div>消费满 RM{{ "%g"|format(ref_info.min5) }} 的朋友：<b>{{ ref_info.q5 }}/{{ ref_info.need5 }}</b>（达标奖励 RM{{ "%g"|format(ref_info.amt5) }}）</div>
+                            <div>消费满 RM{{ "%g"|format(ref_info.min20) }} 的朋友：<b>{{ ref_info.q20 }}/{{ ref_info.need20 }}</b>（达标奖励 RM{{ "%g"|format(ref_info.amt20) }}）</div>
+                        </div>
+                        {% endif %}
+
+                        <div class="bg-white rounded-lg p-3 space-y-2">
+                            <div class="font-bold text-xs text-purple-800">Credit 明细与有效期</div>
+                            {% if base_credit > 0 %}
+                            <form action="/admin/customer/base-valid/{{ selected_customer.id }}" method="POST" class="flex flex-wrap items-center gap-2 text-xs">
+                                <span class="text-gray-700">储值 Credit（目前不过期）<b>RM {{ "%.2f"|format(base_credit) }}</b></span>
+                                <input type="hidden" name="amount" value="{{ base_credit }}">
+                                <span class="text-gray-500">设置有效期至</span>
+                                <input type="date" name="expires_at" class="border border-gray-200 rounded-lg p-1.5" required>
+                                <button class="bg-gray-800 text-white px-2.5 py-1.5 rounded-lg font-bold hover:bg-black">设置</button>
+                            </form>
+                            {% else %}
+                            <div class="text-xs text-gray-400">没有不过期的储值 Credit</div>
+                            {% endif %}
+                            {% for l in lots %}
+                            <form action="/admin/lot/update/{{ l.id }}" method="POST" class="flex flex-wrap items-center gap-2 text-xs border-t border-gray-100 pt-2">
+                                <span class="text-gray-700 min-w-[170px]"><b>RM {{ "%.2f"|format(l.remaining) }}</b> · {{ lot_labels.get(l.kind, l.kind) }}</span>
+                                <span class="text-gray-500">到期日</span>
+                                <input type="date" name="expires_at" value="{{ l.expires_at or '' }}" class="border border-gray-200 rounded-lg p-1.5">
+                                <button class="bg-gray-100 text-gray-700 px-2.5 py-1.5 rounded-lg font-bold hover:bg-gray-200">保存</button>
+                                <span class="text-[10px] text-gray-400">留空 = 不过期</span>
+                            </form>
+                            {% endfor %}
+                        </div>
+                    </div>
+
                     <div>
-                        <h3 class="font-bold text-gray-800 text-sm mb-2">🎁 Credit 赠送记录</h3>
+                        <h3 class="font-bold text-gray-800 text-sm mb-2">🎁 Credit 记录（赠送 / 到期）</h3>
                         <div class="space-y-2">
                             {% for l in credit_logs %}
                             <div class="flex justify-between items-center bg-gray-50 rounded-lg p-3 text-sm">
                                 <div>
-                                    <div class="font-semibold text-green-600">+ RM {{ "%.2f"|format(l.amount) }}</div>
+                                    <div class="font-semibold {% if l.amount >= 0 %}text-green-600{% else %}text-red-500{% endif %}">{{ '+' if l.amount >= 0 else '-' }} RM {{ "%.2f"|format(l.amount|abs) }}</div>
                                     <div class="text-xs text-gray-500">{{ l.reason }}</div>
                                 </div>
                                 <div class="text-xs text-gray-400">{{ l.created_at }}</div>
@@ -1548,6 +1698,10 @@ def admin_customers():
                     <div class="mb-3">
                         <label class="block text-xs font-semibold text-gray-500 mb-1">电话号码 (唯一凭证)</label>
                         <input type="text" name="phone" class="w-full border border-gray-200 rounded-lg p-2 text-sm" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="block text-xs font-semibold text-gray-500 mb-1">推荐人邀请码或电话（选填，朋友介绍来的新客）</label>
+                        <input type="text" name="referrer_input" placeholder="例如: SARA7K2X 或 推荐人电话" class="w-full border border-gray-200 rounded-lg p-2 text-sm">
                     </div>
                     <div class="mb-4">
                         <label class="block text-xs font-semibold text-gray-500 mb-1">初始赠送 Credit (RM)</label>
@@ -1593,6 +1747,10 @@ def admin_customers():
                         <label class="block text-xs font-semibold text-gray-500 mb-1">赠送金额 (RM)</label>
                         <input type="number" step="0.01" min="0.01" name="amount" class="w-full border border-gray-200 rounded-lg p-2 text-sm" required>
                     </div>
+                    <div class="mb-3">
+                        <label class="block text-xs font-semibold text-gray-500 mb-1">有效期（月，0 = 不过期）</label>
+                        <input type="number" min="0" name="valid_months" value="0" class="w-full border border-gray-200 rounded-lg p-2 text-sm">
+                    </div>
                     <div class="mb-4">
                         <label class="block text-xs font-semibold text-gray-500 mb-1">原因（会记录下来）</label>
                         <input type="text" name="reason" value="Free credit" class="w-full border border-gray-200 rounded-lg p-2 text-sm">
@@ -1602,7 +1760,7 @@ def admin_customers():
             </div>
         </div>
         {% endif %}
-    """), customers=customers, search_query=search_query, selected_customer=selected_customer, appointments=appointments, orders=orders, credit_logs=credit_logs, error=request.args.get("error"), success=request.args.get("success"))
+    """), customers=customers, search_query=search_query, selected_customer=selected_customer, appointments=appointments, orders=orders, credit_logs=credit_logs, lots=lots, ref_info=ref_info, base_credit=base_credit, lot_labels=LOT_KIND_LABELS, error=request.args.get("error"), success=request.args.get("success"))
 
 @app.route("/admin/customer/add", methods=["POST"])
 @admin_required
@@ -1610,14 +1768,24 @@ def admin_add_customer():
     name = request.form.get("name")
     phone = request.form.get("phone")
     credits = float(request.form.get("credits", 0))
+    referrer_input = (request.form.get("referrer_input") or "").strip()
     token = secrets.token_hex(8)
+    new_id = None
+    msg_args = {}
     with get_db() as conn:
         with conn.cursor() as cursor:
             try:
-                cursor.execute("INSERT INTO customers (name, phone, token, credits) VALUES (%s, %s, %s, %s)", (name, phone, token, credits))
+                cursor.execute("INSERT INTO customers (name, phone, token, credits) VALUES (%s, %s, %s, %s) RETURNING id", (name, phone, token, credits))
+                new_id = cursor.fetchone()["id"]
                 conn.commit()
             except:
                 conn.rollback()
+            if new_id and referrer_input:
+                ok, msg = link_referral(cursor, new_id, referrer_input)
+                conn.commit()
+                msg_args = {"success": msg} if ok else {"error": msg}
+    if new_id:
+        return redirect(url_for("admin_customers", id=new_id, **msg_args))
     return redirect(url_for("admin_customers"))
 
 @app.route("/admin/customer/update/<int:id>", methods=["POST"])
@@ -1643,18 +1811,19 @@ def admin_customer_add_credit(id):
         amount = round(float(request.form.get("amount", 0) or 0), 2)
     except ValueError:
         amount = 0
+    try:
+        months = max(0, int(float(request.form.get("valid_months", 0) or 0)))
+    except ValueError:
+        months = 0
     reason = (request.form.get("reason") or "").strip() or "Free credit"
     if amount <= 0:
         return redirect(url_for("admin_customers", id=id, error="赠送金额必须大于 0"))
     with get_db() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("UPDATE customers SET credits = credits + %s WHERE id = %s", (amount, id))
-            cursor.execute(
-                "INSERT INTO credit_logs (customer_id, amount, reason, created_at) VALUES (%s, %s, %s, %s)",
-                (id, amount, reason, get_current_time())
-            )
+            lot_id, exp = grant_credit_lot(cursor, id, amount, "gift", reason, months)
             conn.commit()
-    return redirect(url_for("admin_customers", id=id, success=f"已赠送 RM {amount:.2f} Credit"))
+    tail = f"，{exp} 到期" if exp else "，不过期"
+    return redirect(url_for("admin_customers", id=id, success=f"已赠送 RM {amount:.2f} Credit{tail}"))
 
 @app.route("/admin/customer/detail/<int:id>")
 @admin_required
@@ -1684,6 +1853,7 @@ ADMIN_APPOINTMENTS_TEMPLATE = """
                 <a href="/admin/staff" class="hover:bg-indigo-700 px-2 py-1 rounded">员工与佣金管理</a>
                 <a href="/admin/reports" class="hover:bg-indigo-700 px-2 py-1 rounded">90天报表</a>
                 <a href="/admin/payroll" class="hover:bg-indigo-700 px-2 py-1 rounded">薪资报表</a>
+                <a href="/admin/referrals" class="hover:bg-indigo-700 px-2 py-1 rounded">🎁 推荐与Credit</a>
                 <a href="/admin/settings" class="hover:bg-indigo-700 px-2 py-1 rounded">⚙️ 设置</a>
                 <a href="/" target="_blank" class="bg-green-600 px-2 py-1 rounded hover:bg-green-700">🔗 顾客预约页面</a>
                 <a href="/admin/logout" class="bg-red-500 px-2 py-1 rounded hover:bg-red-600">退出</a>
@@ -2296,6 +2466,743 @@ def admin_appointment_whatsapp(id):
     wa_url = f"https://api.whatsapp.com/send?phone={phone}&text={urllib.parse.quote(msg)}"
     return redirect(wa_url)
 
+# ==========================================
+# 推荐奖励 + 有效期 Credit
+# ==========================================
+REF_DEFAULTS = {
+    "ref_enabled": "1",
+    "ref_reward_amount": "20",          # 朋友首单付款后，推荐人得到的 Credit
+    "ref_reward_valid_months": "6",
+    "ref_reward_min_spend": "0",        # 朋友首单最低消费（0 = 没有最低消费）
+    "ref_cycle_months": "12",           # 里程碑周期：从推荐人的第一位有效推荐开始算，满这么多个月自动刷新
+    "ref_bonus5_count": "5",
+    "ref_bonus5_amount": "50",
+    "ref_bonus5_min_spend": "288",
+    "ref_bonus5_valid_months": "6",
+    "ref_bonus20_count": "20",
+    "ref_bonus20_amount": "600",
+    "ref_bonus20_min_spend": "288",
+    "ref_bonus20_valid_months": "12",
+    "ref_monthly_cap": "0",             # 每位推荐人每月最多拿几次 RM20 奖励（0 = 不设上限）
+    "expiry_alert_days": "10",          # Credit 到期前几天开始提醒你跟进
+    "topup_valid_months": "0",          # 顾客自己充值的 Credit 默认有效期（0 = 不过期，可以在会员页单独调整）
+}
+
+GIFT_LOT_KINDS = ("R20", "B5", "B20", "gift")
+LOT_KIND_LABELS = {"R20": "推荐奖励", "B5": "5位里程碑奖励", "B20": "20位里程碑奖励", "gift": "赠送", "topup": "储值"}
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 去掉容易看错的 0/O/1/I
+
+def today_my():
+    return datetime.now(MY_TZ).date()
+
+def parse_date(s):
+    return datetime.strptime(s, "%Y-%m-%d").date()
+
+def add_months(d, n):
+    y = d.year + (d.month - 1 + n) // 12
+    m = (d.month - 1 + n) % 12 + 1
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return d.replace(year=y, month=m, day=day)
+
+def cfg_float(cfg, key):
+    try:
+        return float(cfg.get(key, REF_DEFAULTS[key]))
+    except (ValueError, TypeError):
+        return float(REF_DEFAULTS[key])
+
+def cfg_int(cfg, key):
+    try:
+        return int(float(cfg.get(key, REF_DEFAULTS[key])))
+    except (ValueError, TypeError):
+        return int(float(REF_DEFAULTS[key]))
+
+def load_ref_settings(cursor):
+    cfg = dict(REF_DEFAULTS)
+    cursor.execute("SELECT key, value FROM settings WHERE key = ANY(%s)", (list(REF_DEFAULTS.keys()),))
+    for r in cursor.fetchall():
+        cfg[r["key"]] = r["value"]
+    return cfg
+
+def mask_name(name):
+    name = (name or "").strip()
+    return (name[:1] + "***") if name else "***"
+
+def sweep_expired_credits(cursor):
+    """把已经过期的有效期 Credit 从顾客余额里扣掉（谁打开页面谁触发，不需要定时任务）。调用后需要 commit"""
+    today_str = today_my().strftime("%Y-%m-%d")
+    cursor.execute("""
+        SELECT id, customer_id, remaining FROM credit_lots
+        WHERE remaining > 0.004 AND expires_at IS NOT NULL AND expires_at < %s
+    """, (today_str,))
+    rows = cursor.fetchall()
+    for r in rows:
+        cursor.execute("UPDATE customers SET credits = GREATEST(0, COALESCE(credits, 0) - %s) WHERE id = %s", (r["remaining"], r["customer_id"]))
+        cursor.execute("UPDATE credit_lots SET remaining = 0, expired = TRUE WHERE id = %s", (r["id"],))
+        cursor.execute(
+            "INSERT INTO credit_logs (customer_id, amount, reason, created_at) VALUES (%s, %s, %s, %s)",
+            (r["customer_id"], -float(r["remaining"]), "Credit expired", get_current_time())
+        )
+    return len(rows)
+
+def sweep_and_commit():
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            n = sweep_expired_credits(cursor)
+            conn.commit()
+    return n
+
+def grant_credit_lot(cursor, customer_id, amount, kind, reason, months, order_id=None, referral_id=None):
+    """发一张有（或没有）有效期的 Credit 券：同时加到顾客余额，并记进 Credit 记录"""
+    amount = round(float(amount), 2)
+    expires_at = None
+    if months and int(months) > 0:
+        expires_at = add_months(today_my(), int(months)).strftime("%Y-%m-%d")
+    cursor.execute("UPDATE customers SET credits = COALESCE(credits, 0) + %s WHERE id = %s", (amount, customer_id))
+    cursor.execute("""
+        INSERT INTO credit_lots (customer_id, amount, remaining, kind, reason, created_at, expires_at, order_id, referral_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+    """, (customer_id, amount, amount, kind, reason, get_current_time(), expires_at, order_id, referral_id))
+    lot_id = cursor.fetchone()["id"]
+    log_reason = reason + (f" (valid until {expires_at})" if expires_at else "")
+    cursor.execute(
+        "INSERT INTO credit_logs (customer_id, amount, reason, created_at) VALUES (%s, %s, %s, %s)",
+        (customer_id, amount, log_reason, get_current_time())
+    )
+    return lot_id, expires_at
+
+def allocate_credit_to_lots(cursor, customer_id, order_id, amount):
+    """用储值付款时：先用快到期的 Credit，再用不过期的赠送券，剩下的才是不过期的储值。
+    customers.credits 总额在外面已经扣了，这里只负责记录每张券用了多少（作废订单时按原券退回）"""
+    today_str = today_my().strftime("%Y-%m-%d")
+    left = round(float(amount), 2)
+    cursor.execute("""
+        SELECT id, remaining FROM credit_lots
+        WHERE customer_id = %s AND remaining > 0.004 AND (expires_at IS NULL OR expires_at >= %s)
+        ORDER BY (expires_at IS NULL), expires_at ASC, id ASC
+    """, (customer_id, today_str))
+    for lot in cursor.fetchall():
+        if left <= 0.004:
+            break
+        use = round(min(float(lot["remaining"]), left), 2)
+        cursor.execute("UPDATE credit_lots SET remaining = remaining - %s WHERE id = %s", (use, lot["id"]))
+        cursor.execute("INSERT INTO credit_lot_usage (order_id, lot_id, amount) VALUES (%s, %s, %s)", (order_id, lot["id"], use))
+        left = round(left - use, 2)
+
+def ensure_referral_code(cursor, customer_id):
+    """消费过（至少一笔正常订单）的顾客才有邀请码；没有就自动生成"""
+    cursor.execute("SELECT name, referral_code FROM customers WHERE id = %s", (customer_id,))
+    c = cursor.fetchone()
+    if not c:
+        return None
+    if c["referral_code"]:
+        return c["referral_code"]
+    cursor.execute("SELECT COUNT(*) FROM orders WHERE customer_id = %s AND status = 'NORMAL'", (customer_id,))
+    if cursor.fetchone()["count"] == 0:
+        return None
+    prefix = "".join(ch for ch in (c["name"] or "").upper() if ch in CODE_ALPHABET)[:4]
+    n = max(4, 8 - len(prefix))
+    for _ in range(20):
+        code = prefix + "".join(secrets.choice(CODE_ALPHABET) for _ in range(n))
+        cursor.execute("SELECT 1 FROM customers WHERE referral_code = %s", (code,))
+        if not cursor.fetchone():
+            cursor.execute("UPDATE customers SET referral_code = %s WHERE id = %s", (code, customer_id))
+            return code
+    return None
+
+def find_referrer(cursor, text):
+    """用邀请码或电话找推荐人（推荐人必须是消费过的会员）"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    cursor.execute("SELECT id, name, phone FROM customers WHERE referral_code = %s", (t.upper(),))
+    r = cursor.fetchone()
+    if r:
+        return r
+    digits = "".join(ch for ch in t if ch.isdigit())
+    if len(digits) >= 9:
+        cursor.execute("""
+            SELECT id, name, phone FROM customers
+            WHERE RIGHT(regexp_replace(phone, '[^0-9]', '', 'g'), 9) = %s
+        """, (digits[-9:],))
+        r = cursor.fetchone()
+        if r:
+            cursor.execute("SELECT COUNT(*) FROM orders WHERE customer_id = %s AND status = 'NORMAL'", (r["id"],))
+            if cursor.fetchone()["count"] > 0:
+                return r
+    return None
+
+def link_referral(cursor, referred_id, referrer_text, cfg=None):
+    """记录「谁推荐了这位顾客」。只有新客（没有推荐人、没有付过款）才能被推荐。返回 (是否成功, 提示文字)"""
+    cfg = cfg or load_ref_settings(cursor)
+    if cfg.get("ref_enabled") != "1":
+        return False, "推荐功能目前是关闭的"
+    referrer = find_referrer(cursor, referrer_text)
+    if not referrer:
+        return False, "找不到这位推荐人（需要是已经消费过的会员的邀请码或电话）"
+    if referrer["id"] == referred_id:
+        return False, "不能推荐自己"
+    cursor.execute("SELECT 1 FROM referrals WHERE referred_id = %s", (referred_id,))
+    if cursor.fetchone():
+        return False, "这位顾客已经有推荐人了"
+    cursor.execute("SELECT COUNT(*) FROM orders WHERE customer_id = %s AND status = 'NORMAL'", (referred_id,))
+    if cursor.fetchone()["count"] > 0:
+        return False, "这位顾客已经消费过，不算新客"
+    cursor.execute(
+        "INSERT INTO referrals (referrer_id, referred_id, status, created_at) VALUES (%s, %s, 'PENDING', %s)",
+        (referrer["id"], referred_id, get_current_time())
+    )
+    return True, f"已记录推荐人：{referrer['name']}"
+
+def evaluate_referral_bonuses(cursor, referrer_id, cfg):
+    """检查推荐人在当前周期里有没有达到 5 位 / 20 位里程碑（朋友累计真钱消费要达到最低消费），达到就发奖励，每个周期每种只发一次"""
+    msgs = []
+    cursor.execute("SELECT ref_cycle_start FROM customers WHERE id = %s", (referrer_id,))
+    row = cursor.fetchone()
+    cs = row["ref_cycle_start"] if row else None
+    if not cs:
+        return msgs
+    cyc = cfg_int(cfg, "ref_cycle_months") or 12
+    if add_months(parse_date(cs), cyc) <= today_my():
+        return msgs
+    cursor.execute("""
+        SELECT r.id, COALESCE(SUM(o.total_amount), 0) AS spend
+        FROM referrals r
+        LEFT JOIN orders o ON o.customer_id = r.referred_id AND o.status = 'NORMAL' AND o.payment_details != %s
+        WHERE r.referrer_id = %s AND r.cycle_start = %s AND r.status = 'REWARDED'
+        GROUP BY r.id
+    """, (CREDIT_PAY_METHOD, referrer_id, cs))
+    spends = [float(r["spend"]) for r in cursor.fetchall()]
+    for kind, key in (("B5", "ref_bonus5"), ("B20", "ref_bonus20")):
+        need = cfg_int(cfg, key + "_count")
+        amount = cfg_float(cfg, key + "_amount")
+        min_spend = cfg_float(cfg, key + "_min_spend")
+        months = cfg_int(cfg, key + "_valid_months")
+        if need <= 0 or amount <= 0:
+            continue
+        qualified = sum(1 for s in spends if s + 0.001 >= min_spend)
+        if qualified < need:
+            continue
+        cursor.execute("SELECT 1 FROM referral_rewards WHERE referrer_id = %s AND cycle_start = %s AND kind = %s", (referrer_id, cs, kind))
+        if cursor.fetchone():
+            continue
+        lot_id, exp = grant_credit_lot(cursor, referrer_id, amount, kind, f"Referral bonus: {need} friends", months)
+        cursor.execute("""
+            INSERT INTO referral_rewards (referrer_id, cycle_start, kind, amount, lot_id, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """, (referrer_id, cs, kind, amount, lot_id, get_current_time()))
+        msgs.append(f"🏆 推荐人达成 {need} 位（朋友消费满 RM{min_spend:g}），额外发放 RM{amount:g} Credit")
+    return msgs
+
+def process_referral_after_order(cursor, customer_id, order_id, order_total, pay_method, cfg):
+    """每一笔真钱付款的订单之后调用：朋友首单付款 → 给推荐人发 RM20；之后每笔消费都会重新检查 5 位 / 20 位里程碑"""
+    msgs = []
+    if cfg.get("ref_enabled") != "1" or pay_method == CREDIT_PAY_METHOD:
+        return msgs
+    cursor.execute("SELECT * FROM referrals WHERE referred_id = %s", (customer_id,))
+    ref = cursor.fetchone()
+    if not ref or ref["status"] == "REJECTED":
+        return msgs
+    referrer_id = ref["referrer_id"]
+    today = today_my()
+    today_str = today.strftime("%Y-%m-%d")
+    if ref["status"] == "PENDING":
+        if order_total + 0.001 < cfg_float(cfg, "ref_reward_min_spend"):
+            return msgs
+        cap = cfg_int(cfg, "ref_monthly_cap")
+        if cap > 0:
+            cursor.execute(
+                "SELECT COUNT(*) FROM referrals WHERE referrer_id = %s AND status = 'REWARDED' AND rewarded_at LIKE %s",
+                (referrer_id, today.strftime("%Y-%m") + "%")
+            )
+            if cursor.fetchone()["count"] >= cap:
+                cursor.execute("UPDATE referrals SET status = 'REJECTED', note = %s WHERE id = %s", ("超过每月上限", ref["id"]))
+                return ["⚠️ 推荐人本月已达奖励上限，这次推荐不发奖励"]
+        cursor.execute("SELECT ref_cycle_start FROM customers WHERE id = %s", (referrer_id,))
+        cs = cursor.fetchone()["ref_cycle_start"]
+        cyc = cfg_int(cfg, "ref_cycle_months") or 12
+        if not cs or add_months(parse_date(cs), cyc) <= today:
+            cs = today_str  # 新的周期：从这一位新推荐开始算
+            cursor.execute("UPDATE customers SET ref_cycle_start = %s WHERE id = %s", (cs, referrer_id))
+        amount = cfg_float(cfg, "ref_reward_amount")
+        lot_id = None
+        if amount > 0:
+            cursor.execute("SELECT name FROM customers WHERE id = %s", (customer_id,))
+            fname = cursor.fetchone()["name"]
+            lot_id, exp = grant_credit_lot(
+                cursor, referrer_id, amount, "R20", f"Referral reward: {mask_name(fname)}",
+                cfg_int(cfg, "ref_reward_valid_months"), referral_id=ref["id"]
+            )
+        cursor.execute("""
+            UPDATE referrals SET status = 'REWARDED', first_order_id = %s, reward_lot_id = %s, rewarded_at = %s, cycle_start = %s
+            WHERE id = %s
+        """, (order_id, lot_id, today_str, cs, ref["id"]))
+        if amount > 0:
+            msgs.append(f"🎁 已给推荐人发放 RM{amount:g} Credit")
+    msgs += evaluate_referral_bonuses(cursor, referrer_id, cfg)
+    return msgs
+
+def revoke_referral(cursor, referral_id, reason):
+    """拒绝/撤销一笔推荐：把还没用掉的奖励 Credit 收回"""
+    cursor.execute("SELECT * FROM referrals WHERE id = %s", (referral_id,))
+    ref = cursor.fetchone()
+    if not ref or ref["status"] == "REJECTED":
+        return False
+    if ref["reward_lot_id"]:
+        cursor.execute("SELECT id, customer_id, remaining FROM credit_lots WHERE id = %s", (ref["reward_lot_id"],))
+        lot = cursor.fetchone()
+        if lot and float(lot["remaining"]) > 0.004:
+            cursor.execute("UPDATE customers SET credits = GREATEST(0, COALESCE(credits, 0) - %s) WHERE id = %s", (lot["remaining"], lot["customer_id"]))
+            cursor.execute("UPDATE credit_lots SET remaining = 0 WHERE id = %s", (lot["id"],))
+            cursor.execute(
+                "INSERT INTO credit_logs (customer_id, amount, reason, created_at) VALUES (%s, %s, %s, %s)",
+                (lot["customer_id"], -float(lot["remaining"]), "Referral reward revoked", get_current_time())
+            )
+    cursor.execute("UPDATE referrals SET status = 'REJECTED', note = %s WHERE id = %s", (reason, referral_id))
+    return True
+
+def referral_overview(cursor, customer_id, cfg):
+    """给顾客页面 / 会员页用：邀请码、当前周期进度、朋友列表（名字只显示第一个字）"""
+    cursor.execute("SELECT referral_code, ref_cycle_start FROM customers WHERE id = %s", (customer_id,))
+    c = cursor.fetchone() or {}
+    today = today_my()
+    cyc = cfg_int(cfg, "ref_cycle_months") or 12
+    cs = c.get("ref_cycle_start")
+    active = bool(cs) and add_months(parse_date(cs), cyc) > today
+    cycle_end = add_months(parse_date(cs), cyc).strftime("%Y-%m-%d") if active else None
+    min5 = cfg_float(cfg, "ref_bonus5_min_spend")
+    min20 = cfg_float(cfg, "ref_bonus20_min_spend")
+    cursor.execute("""
+        SELECT r.id, r.status, r.cycle_start, cu.name AS friend_name,
+               COALESCE((SELECT SUM(o.total_amount) FROM orders o
+                         WHERE o.customer_id = r.referred_id AND o.status = 'NORMAL' AND o.payment_details != %s), 0) AS spend
+        FROM referrals r JOIN customers cu ON cu.id = r.referred_id
+        WHERE r.referrer_id = %s ORDER BY r.id DESC
+    """, (CREDIT_PAY_METHOD, customer_id))
+    friends = []
+    joined = q5 = q20 = pending = 0
+    for r in cursor.fetchall():
+        spend = float(r["spend"])
+        in_cycle = active and r["status"] == "REWARDED" and r["cycle_start"] == cs
+        if r["status"] == "PENDING":
+            pending += 1
+        if in_cycle:
+            joined += 1
+            if spend + 0.001 >= min5:
+                q5 += 1
+            if spend + 0.001 >= min20:
+                q20 += 1
+        friends.append({"masked": mask_name(r["friend_name"]), "status": r["status"], "spend": spend, "in_cycle": in_cycle})
+    return {
+        "code": c.get("referral_code"), "cycle_end": cycle_end, "joined": joined, "q5": q5, "q20": q20,
+        "pending": pending, "friends": friends,
+        "need5": cfg_int(cfg, "ref_bonus5_count"), "need20": cfg_int(cfg, "ref_bonus20_count"),
+        "amt5": cfg_float(cfg, "ref_bonus5_amount"), "amt20": cfg_float(cfg, "ref_bonus20_amount"),
+        "min5": min5, "min20": min20,
+        "reward_amt": cfg_float(cfg, "ref_reward_amount"), "reward_months": cfg_int(cfg, "ref_reward_valid_months"),
+        "enabled": cfg.get("ref_enabled") == "1",
+    }
+
+def build_referral_note_lines(cfg, link=None):
+    """单据底部的推荐说明，非常简短"""
+    if cfg.get("ref_enabled") != "1":
+        return []
+    amt = cfg_float(cfg, "ref_reward_amount")
+    if amt <= 0:
+        return []
+    lines = [f"Refer a friend & earn RM{amt:g} Credit when they make their 1st payment (valid {cfg_int(cfg, 'ref_reward_valid_months')} months)."]
+    c5, a5, m5 = cfg_int(cfg, "ref_bonus5_count"), cfg_float(cfg, "ref_bonus5_amount"), cfg_float(cfg, "ref_bonus5_min_spend")
+    c20, a20, m20 = cfg_int(cfg, "ref_bonus20_count"), cfg_float(cfg, "ref_bonus20_amount"), cfg_float(cfg, "ref_bonus20_min_spend")
+    if c5 > 0 and a5 > 0 and c20 > 0 and a20 > 0:
+        if abs(m5 - m20) < 0.001:
+            lines.append(f"Bonus: {c5} friends spending RM{m5:g}+ = extra RM{a5:g}; {c20} friends = extra RM{a20:g}.")
+        else:
+            lines.append(f"Bonus: {c5} friends (RM{m5:g}+ each) = extra RM{a5:g}; {c20} friends (RM{m20:g}+ each) = extra RM{a20:g}.")
+    if link:
+        lines.append(f"Your link: {link}")
+    return lines
+
+def receipt_referral_lines(customer_id, ensure=False):
+    """给 WhatsApp 单据 / 网页单据 / PDF 底部用的推荐说明（出错就不显示，不影响单据本身）"""
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cursor:
+                cfg = load_ref_settings(cursor)
+                if cfg.get("ref_enabled") != "1":
+                    return []
+                if ensure:
+                    code = ensure_referral_code(cursor, customer_id)
+                else:
+                    cursor.execute("SELECT referral_code FROM customers WHERE id = %s", (customer_id,))
+                    row = cursor.fetchone()
+                    code = row["referral_code"] if row else None
+                conn.commit()
+        link = (request.host_url.rstrip('/') + "/r/" + code) if code else None
+        return build_referral_note_lines(cfg, link)
+    except Exception:
+        return []
+
+def count_expiring_customers():
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cfg = load_ref_settings(cursor)
+            today = today_my()
+            limit_str = (today + timedelta(days=cfg_int(cfg, "expiry_alert_days"))).strftime("%Y-%m-%d")
+            cursor.execute("""
+                SELECT COUNT(DISTINCT customer_id) AS n FROM credit_lots
+                WHERE remaining > 0.004 AND expires_at IS NOT NULL AND expires_at >= %s AND expires_at <= %s
+                  AND COALESCE(followup_done, FALSE) = FALSE
+            """, (today.strftime("%Y-%m-%d"), limit_str))
+            return cursor.fetchone()["n"]
+
+def cron_key():
+    return hashlib.sha256(("cron:" + ADMIN_PASSWORD).encode()).hexdigest()[:16]
+
+def get_expiring_groups(cursor, cfg):
+    """把即将到期的 Credit 按顾客分组"""
+    today = today_my()
+    today_str = today.strftime("%Y-%m-%d")
+    limit_str = (today + timedelta(days=cfg_int(cfg, "expiry_alert_days"))).strftime("%Y-%m-%d")
+    cursor.execute("""
+        SELECT l.id, l.customer_id, l.remaining, l.kind, l.expires_at, COALESCE(l.followup_done, FALSE) AS followup_done,
+               c.name, c.phone
+        FROM credit_lots l JOIN customers c ON c.id = l.customer_id
+        WHERE l.remaining > 0.004 AND l.expires_at IS NOT NULL AND l.expires_at >= %s AND l.expires_at <= %s
+        ORDER BY l.expires_at ASC, l.id ASC
+    """, (today_str, limit_str))
+    groups = {}
+    order = []
+    for r in cursor.fetchall():
+        g = groups.get(r["customer_id"])
+        if not g:
+            g = {"customer_id": r["customer_id"], "name": r["name"], "phone": r["phone"], "lots": [], "total": 0.0, "done": True, "days_left": None}
+            groups[r["customer_id"]] = g
+            order.append(r["customer_id"])
+        days_left = (parse_date(r["expires_at"]) - today).days
+        g["lots"].append({"remaining": float(r["remaining"]), "kind": LOT_KIND_LABELS.get(r["kind"], r["kind"]), "expires_at": r["expires_at"], "days_left": days_left})
+        g["total"] += float(r["remaining"])
+        if not r["followup_done"]:
+            g["done"] = False
+        if g["days_left"] is None or days_left < g["days_left"]:
+            g["days_left"] = days_left
+    return [groups[k] for k in order]
+
+@app.route("/r/<code>")
+def referral_landing(code):
+    code = (code or "").strip().upper()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id FROM customers WHERE referral_code = %s", (code,))
+            found = cursor.fetchone()
+    if found:
+        session.permanent = True
+        session["ref_code"] = code
+        return redirect(url_for("index", ref=code))
+    return redirect(url_for("index"))
+
+REFERRALS_PAGE_TEMPLATE = """
+    <div class="space-y-6">
+        {% if flash %}<div class="p-3 bg-green-50 border border-green-200 text-green-700 rounded-lg text-sm font-bold">✅ {{ flash }}</div>{% endif %}
+
+        <!-- 即将到期 -->
+        <div id="expiring" class="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+            <h2 class="text-lg font-bold text-gray-900 mb-1">⏰ Credit 即将到期（{{ alert_days }} 天内）</h2>
+            <p class="text-xs text-gray-500 mb-4">点「💬 WhatsApp」会打开写好的提醒消息，你确认后直接发给顾客。发完点「✓ 已跟进」，这位顾客就不会再算进首页的提醒数量。</p>
+            <div class="space-y-3">
+                {% for g in expiring %}
+                <div class="border rounded-xl p-4 {% if g.done %}bg-gray-50 opacity-70{% else %}border-amber-200 bg-amber-50{% endif %}">
+                    <div class="flex flex-wrap justify-between items-center gap-2">
+                        <div>
+                            <div class="font-bold text-gray-900">{{ g.name }} <span class="text-gray-400 font-normal text-sm">{{ g.phone }}</span></div>
+                            <div class="text-sm text-gray-600 mt-1">
+                                {% for l in g.lots %}
+                                <div>RM {{ "%.2f"|format(l.remaining) }} · {{ l.kind }} · <b>{{ l.expires_at }}</b> 到期（还剩 {{ l.days_left }} 天）</div>
+                                {% endfor %}
+                            </div>
+                        </div>
+                        <div class="flex gap-2 items-center">
+                            <a href="/admin/expiring/whatsapp/{{ g.customer_id }}" target="_blank" class="bg-green-600 text-white px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-green-700">💬 WhatsApp</a>
+                            {% if g.done %}
+                            <a href="/admin/expiring/done/{{ g.customer_id }}?undo=1" class="text-xs text-gray-500 underline font-bold">撤销已跟进</a>
+                            {% else %}
+                            <a href="/admin/expiring/done/{{ g.customer_id }}" class="bg-white border border-gray-300 text-gray-700 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-gray-100">✓ 已跟进</a>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+                {% else %}
+                <p class="text-gray-400 text-sm">{{ alert_days }} 天内没有即将到期的 Credit 🎉</p>
+                {% endfor %}
+            </div>
+            <details class="mt-4 text-xs text-gray-500">
+                <summary class="cursor-pointer font-semibold text-indigo-600">想每天自动收到 Telegram / 邮件汇总？</summary>
+                <p class="mt-2">到 cron-job.org 新建一个每天早上执行的任务，网址填下面这个（配好「设置」页的 Telegram 或邮箱通知后，每天会推送一条即将到期汇总）：</p>
+                <code class="block mt-1 p-2 bg-gray-100 rounded break-all">{{ cron_url }}</code>
+            </details>
+        </div>
+
+        <!-- 推荐设置 -->
+        <div class="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+            <h2 class="text-lg font-bold text-gray-900 mb-1">⚙️ 推荐奖励与有效期设置</h2>
+            <p class="text-xs text-gray-500 mb-4">改了之后只对以后新发的奖励生效，已经发出去的 Credit 保持原来的有效期（可以在会员页单独调整某一张的到期日）。</p>
+            <form action="/admin/referrals/settings" method="POST" class="space-y-5">
+                <label class="flex items-center gap-2 text-sm font-bold text-gray-800">
+                    <input type="checkbox" name="ref_enabled" {% if cfg.ref_enabled == '1' %}checked{% endif %} class="w-4 h-4"> 开启推荐奖励功能
+                </label>
+                <div>
+                    <h3 class="text-sm font-bold text-gray-700 mb-2">每位朋友首单付款后，推荐人得到</h3>
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <div><label class="block text-xs text-gray-500 mb-1">奖励 Credit (RM)</label><input type="number" step="0.01" min="0" name="ref_reward_amount" value="{{ cfg.ref_reward_amount }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">有效期（月）</label><input type="number" min="0" name="ref_reward_valid_months" value="{{ cfg.ref_reward_valid_months }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">朋友首单最低消费 (RM)</label><input type="number" step="0.01" min="0" name="ref_reward_min_spend" value="{{ cfg.ref_reward_min_spend }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">每人每月最多几次（0=不限）</label><input type="number" min="0" name="ref_monthly_cap" value="{{ cfg.ref_monthly_cap }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                    </div>
+                </div>
+                <div>
+                    <h3 class="text-sm font-bold text-gray-700 mb-2">里程碑奖励（朋友累计「真钱消费」达到最低消费才算一位）</h3>
+                    <div class="grid grid-cols-2 md:grid-cols-5 gap-3 items-end mb-2">
+                        <div><label class="block text-xs text-gray-500 mb-1">第一档：满几位</label><input type="number" min="0" name="ref_bonus5_count" value="{{ cfg.ref_bonus5_count }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">额外奖励 (RM)</label><input type="number" step="0.01" min="0" name="ref_bonus5_amount" value="{{ cfg.ref_bonus5_amount }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">每位朋友最低消费 (RM)</label><input type="number" step="0.01" min="0" name="ref_bonus5_min_spend" value="{{ cfg.ref_bonus5_min_spend }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">有效期（月）</label><input type="number" min="0" name="ref_bonus5_valid_months" value="{{ cfg.ref_bonus5_valid_months }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                    </div>
+                    <div class="grid grid-cols-2 md:grid-cols-5 gap-3 items-end">
+                        <div><label class="block text-xs text-gray-500 mb-1">第二档：满几位</label><input type="number" min="0" name="ref_bonus20_count" value="{{ cfg.ref_bonus20_count }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">额外奖励 (RM)</label><input type="number" step="0.01" min="0" name="ref_bonus20_amount" value="{{ cfg.ref_bonus20_amount }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">每位朋友最低消费 (RM)</label><input type="number" step="0.01" min="0" name="ref_bonus20_min_spend" value="{{ cfg.ref_bonus20_min_spend }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                        <div><label class="block text-xs text-gray-500 mb-1">有效期（月）</label><input type="number" min="0" name="ref_bonus20_valid_months" value="{{ cfg.ref_bonus20_valid_months }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                    </div>
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <div><label class="block text-xs text-gray-500 mb-1">里程碑周期（月）：从第一位有效推荐开始算，满了自动刷新</label><input type="number" min="1" name="ref_cycle_months" value="{{ cfg.ref_cycle_months }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                    <div><label class="block text-xs text-gray-500 mb-1">到期前几天提醒我</label><input type="number" min="1" name="expiry_alert_days" value="{{ cfg.expiry_alert_days }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                    <div><label class="block text-xs text-gray-500 mb-1">顾客充值 Credit 默认有效期（月，0=不过期）</label><input type="number" min="0" name="topup_valid_months" value="{{ cfg.topup_valid_months }}" class="w-full border rounded-lg p-2 text-sm"></div>
+                </div>
+                <button class="bg-indigo-600 text-white px-5 py-2 rounded-lg font-bold text-sm hover:bg-indigo-700">保存设置</button>
+            </form>
+        </div>
+
+        <!-- 推荐记录 -->
+        <div class="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+            <div class="flex flex-wrap justify-between items-center gap-2 mb-3">
+                <h2 class="text-lg font-bold text-gray-900">🤝 推荐记录</h2>
+                <div class="text-xs text-gray-500">已奖励 {{ stats.rewarded }} · 等首单付款 {{ stats.pending }} · 本月发出奖励 RM {{ "%.2f"|format(stats.month_cost) }} · 赠送 Credit 累计已被使用 RM {{ "%.2f"|format(stats.used_total) }}</div>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-left text-sm border-collapse">
+                    <thead><tr class="border-b bg-gray-50 text-xs text-gray-400"><th class="p-2">时间</th><th class="p-2">推荐人</th><th class="p-2">朋友</th><th class="p-2">状态</th><th class="p-2">备注</th><th class="p-2">操作</th></tr></thead>
+                    <tbody>
+                        {% for r in referrals %}
+                        <tr class="border-b">
+                            <td class="p-2 text-xs text-gray-500">{{ r.created_at }}</td>
+                            <td class="p-2"><a href="/admin/customers?id={{ r.referrer_id }}" class="font-semibold text-indigo-600 hover:underline">{{ r.referrer_name }}</a><div class="text-[11px] text-gray-400">{{ r.referrer_phone }}</div></td>
+                            <td class="p-2"><a href="/admin/customers?id={{ r.referred_id }}" class="font-semibold text-indigo-600 hover:underline">{{ r.friend_name }}</a><div class="text-[11px] text-gray-400">{{ r.friend_phone }}</div></td>
+                            <td class="p-2">
+                                {% if r.status == 'REWARDED' %}<span class="bg-green-100 text-green-700 px-2 py-0.5 rounded-full text-xs font-bold">已奖励</span>
+                                {% elif r.status == 'PENDING' %}<span class="bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full text-xs font-bold">等首单付款</span>
+                                {% else %}<span class="bg-red-100 text-red-600 px-2 py-0.5 rounded-full text-xs font-bold">已拒绝</span>{% endif %}
+                            </td>
+                            <td class="p-2 text-xs text-gray-500">{{ r.note or '' }}</td>
+                            <td class="p-2">{% if r.status != 'REJECTED' %}<a href="/admin/referrals/reject/{{ r.id }}" onclick="return confirm('确定拒绝这笔推荐吗？还没用掉的奖励 Credit 会被收回。')" class="text-red-500 text-xs font-bold">拒绝</a>{% endif %}</td>
+                        </tr>
+                        {% else %}
+                        <tr><td colspan="6" class="p-4 text-gray-400">还没有推荐记录</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+"""
+
+@app.route("/admin/referrals")
+@admin_required
+def admin_referrals():
+    sweep_and_commit()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cfg = load_ref_settings(cursor)
+            expiring = get_expiring_groups(cursor, cfg)
+            cursor.execute("""
+                SELECT r.*, a.name AS referrer_name, a.phone AS referrer_phone, b.name AS friend_name, b.phone AS friend_phone
+                FROM referrals r JOIN customers a ON a.id = r.referrer_id JOIN customers b ON b.id = r.referred_id
+                ORDER BY r.id DESC LIMIT 100
+            """)
+            referrals = cursor.fetchall()
+            cursor.execute("SELECT COUNT(*) FILTER (WHERE status = 'REWARDED') AS rewarded, COUNT(*) FILTER (WHERE status = 'PENDING') AS pending FROM referrals")
+            s = cursor.fetchone()
+            cursor.execute("""
+                SELECT COALESCE(SUM(amount), 0) AS n FROM credit_lots
+                WHERE kind IN ('R20', 'B5', 'B20') AND created_at LIKE %s
+            """, (today_my().strftime("%Y-%m") + "%",))
+            month_cost = float(cursor.fetchone()["n"])
+            cursor.execute("""
+                SELECT COALESCE(SUM(u.amount), 0) AS n FROM credit_lot_usage u
+                JOIN credit_lots l ON l.id = u.lot_id JOIN orders o ON o.id = u.order_id
+                WHERE o.status = 'NORMAL' AND l.kind IN ('R20', 'B5', 'B20', 'gift')
+            """)
+            used_total = float(cursor.fetchone()["n"])
+    stats = {"rewarded": s["rewarded"], "pending": s["pending"], "month_cost": month_cost, "used_total": used_total}
+    cron_url = request.host_url.rstrip('/') + "/cron/expiry-digest/" + cron_key()
+    return render_template_string(
+        LAYOUT_TEMPLATE.replace("{% block content %}{% endblock %}", REFERRALS_PAGE_TEMPLATE),
+        cfg=cfg, expiring=expiring, referrals=referrals, stats=stats, alert_days=cfg_int(cfg, "expiry_alert_days"),
+        cron_url=cron_url, flash=request.args.get("ok")
+    )
+
+@app.route("/admin/referrals/settings", methods=["POST"])
+@admin_required
+def admin_referrals_settings():
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            for key, default in REF_DEFAULTS.items():
+                if key == "ref_enabled":
+                    val = "1" if request.form.get("ref_enabled") else "0"
+                else:
+                    raw = (request.form.get(key) or "").strip()
+                    try:
+                        num = float(raw)
+                        if num < 0:
+                            raise ValueError
+                        val = raw
+                    except ValueError:
+                        val = default
+                cursor.execute(
+                    "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    (key, val)
+                )
+            conn.commit()
+    return redirect(url_for("admin_referrals", ok="设置已保存"))
+
+@app.route("/admin/referrals/reject/<int:id>")
+@admin_required
+def admin_referrals_reject(id):
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            revoke_referral(cursor, id, "后台手动拒绝")
+            conn.commit()
+    return redirect(url_for("admin_referrals", ok="已拒绝这笔推荐"))
+
+@app.route("/admin/expiring/whatsapp/<int:cid>")
+@admin_required
+def admin_expiring_whatsapp(cid):
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cfg = load_ref_settings(cursor)
+            groups = [g for g in get_expiring_groups(cursor, cfg) if g["customer_id"] == cid]
+    if not groups:
+        return redirect(url_for("admin_referrals", ok="这位顾客现在没有即将到期的 Credit"))
+    g = groups[0]
+    lines = "\n".join(f"• RM {l['remaining']:.2f} — expires on {l['expires_at']}" for l in g["lots"])
+    portal_hint = request.host_url.rstrip('/') + "/"
+    msg = (
+        f"Hi {g['name']} 😊\n\n"
+        f"A friendly reminder from Dew Hair Salon 💇 You still have Credit that will expire soon:\n\n"
+        f"{lines}\n\n"
+        f"Book your next visit and use it before it expires: {portal_hint}\n\n"
+        f"We'd love to see you again! 💚"
+    )
+    phone = "".join(filter(str.isdigit, g["phone"]))
+    if phone.startswith('0'):
+        phone = '6' + phone
+    return redirect(f"https://api.whatsapp.com/send?phone={phone}&text={urllib.parse.quote(msg)}")
+
+@app.route("/admin/expiring/done/<int:cid>")
+@admin_required
+def admin_expiring_done(cid):
+    undo = request.args.get("undo") == "1"
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE credit_lots SET followup_done = %s WHERE customer_id = %s AND remaining > 0.004 AND expires_at IS NOT NULL",
+                (not undo, cid)
+            )
+            conn.commit()
+    return redirect(url_for("admin_referrals") + "#expiring")
+
+@app.route("/cron/expiry-digest/<key>")
+def cron_expiry_digest(key):
+    """给 cron-job.org 每天访问一次：把即将到期的 Credit 汇总推送到你的 Telegram / 邮箱，同时也能让网站保持唤醒"""
+    if not hmac.compare_digest(key, cron_key()):
+        return "forbidden", 403
+    sweep_and_commit()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cfg = load_ref_settings(cursor)
+            groups = [g for g in get_expiring_groups(cursor, cfg) if not g["done"]]
+    if not groups:
+        return "ok - nothing expiring", 200
+    lines = [f"⏰ {len(groups)} customer(s) have Credit expiring within {cfg_int(cfg, 'expiry_alert_days')} days:"]
+    for g in groups[:30]:
+        lines.append(f"• {g['name']} ({g['phone']}) — RM {g['total']:.2f}, earliest in {g['days_left']} day(s)")
+    lines.append("\nFollow up: " + request.host_url.rstrip('/') + "/admin/referrals")
+    msg = "\n".join(lines)
+    sent = send_telegram_notification(msg)
+    sent_mail = send_email_notification("⏰ Dew Hair Salon - Credit expiring soon", msg)
+    return f"ok - {len(groups)} customers, telegram={sent}, email={sent_mail}", 200
+
+@app.route("/admin/lot/update/<int:lot_id>", methods=["POST"])
+@admin_required
+def admin_lot_update(lot_id):
+    exp = (request.form.get("expires_at") or "").strip()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT customer_id FROM credit_lots WHERE id = %s", (lot_id,))
+            row = cursor.fetchone()
+            if not row:
+                return redirect(url_for("admin_customers"))
+            cid = row["customer_id"]
+            if exp:
+                try:
+                    parse_date(exp)
+                except ValueError:
+                    return redirect(url_for("admin_customers", id=cid, error="日期格式不对"))
+            cursor.execute("UPDATE credit_lots SET expires_at = %s, followup_done = FALSE WHERE id = %s", (exp or None, lot_id))
+            conn.commit()
+    return redirect(url_for("admin_customers", id=cid, success="有效期已更新（留空 = 不过期）"))
+
+@app.route("/admin/customer/base-valid/<int:id>", methods=["POST"])
+@admin_required
+def admin_customer_base_valid(id):
+    """给顾客原本不过期的储值 Credit 设置有效期：把这部分变成一张有到期日的券"""
+    exp = (request.form.get("expires_at") or "").strip()
+    try:
+        exp_date = parse_date(exp)
+    except ValueError:
+        return redirect(url_for("admin_customers", id=id, error="请选择有效期日期"))
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT COALESCE(credits, 0) AS credits FROM customers WHERE id = %s", (id,))
+            row = cursor.fetchone()
+            if not row:
+                return redirect(url_for("admin_customers"))
+            cursor.execute("SELECT COALESCE(SUM(remaining), 0) AS n FROM credit_lots WHERE customer_id = %s AND remaining > 0.004", (id,))
+            base = max(0.0, round(float(row["credits"]) - float(cursor.fetchone()["n"]), 2))
+            try:
+                amount = round(float(request.form.get("amount") or base), 2)
+            except ValueError:
+                amount = base
+            amount = min(amount, base)
+            if amount <= 0:
+                return redirect(url_for("admin_customers", id=id, error="没有可以设置有效期的储值 Credit"))
+            cursor.execute("""
+                INSERT INTO credit_lots (customer_id, amount, remaining, kind, reason, created_at, expires_at)
+                VALUES (%s, %s, %s, 'topup', %s, %s, %s)
+            """, (id, amount, amount, "Top-up credit (validity set by admin)", get_current_time(), exp_date.strftime("%Y-%m-%d")))
+            conn.commit()
+    return redirect(url_for("admin_customers", id=id, success=f"已把 RM {amount:.2f} 储值 Credit 的有效期设为 {exp}"))
+
+@app.route("/admin/customer/referrer/<int:id>", methods=["POST"])
+@admin_required
+def admin_customer_set_referrer(id):
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            ok, msg = link_referral(cursor, id, request.form.get("referrer_input"))
+            conn.commit()
+    if ok:
+        return redirect(url_for("admin_customers", id=id, success=msg))
+    return redirect(url_for("admin_customers", id=id, error=msg))
+
+
 CREDIT_PAY_METHOD = "Credit Balance Deduct"
 
 def pay_bucket_key(payment):
@@ -2639,6 +3546,12 @@ def build_receipt_pdf(order, items):
 
     elements.append(Spacer(1, 20))
     elements.append(Paragraph("Thank you for visiting us! Hope to see you again soon.", normal))
+    note_lines = receipt_referral_lines(order["customer_id"], ensure=False)
+    if note_lines:
+        small = ParagraphStyle('refnote', parent=normal, fontSize=8, textColor=colors.HexColor('#6b7280'), leading=11)
+        elements.append(Spacer(1, 12))
+        for ln in note_lines:
+            elements.append(Paragraph(escape(ln), small))
 
     doc.build(elements)
     buf.seek(0)
@@ -2725,6 +3638,9 @@ def admin_order_whatsapp(id):
         msg += f"\n📝 *Remark:* {order['remark']}\n"
 
     msg += f"\n📄 *Download your PDF Receipt here:*\n{receipt_link}\n\nHope to see you again soon!"
+    note_lines = receipt_referral_lines(order["customer_id"], ensure=(order["status"] == "NORMAL"))
+    if note_lines:
+        msg += "\n\n🎁 " + "\n".join(note_lines)
 
     phone = "".join(filter(str.isdigit, order['customer_phone']))
     if phone.startswith('0'):
@@ -2750,6 +3666,7 @@ def admin_order_invoice(id):
                 cursor.execute("SELECT staff_name, commission_amount FROM order_item_staff WHERE order_item_id = %s", (item["id"],))
                 item["collaborators"] = cursor.fetchall()
     summary = prepare_receipt_data(order, items)
+    note_lines = receipt_referral_lines(order["customer_id"], ensure=(order["status"] == "NORMAL"))
 
     return render_template_string("""
         <div style="max-width:600px;margin:40px auto;padding:28px;border:1px solid #ccc;font-family:sans-serif;border-radius:8px;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,0.1);">
@@ -2828,13 +3745,19 @@ def admin_order_invoice(id):
             </div>
             {% endif %}
 
+            {% if note_lines %}
+            <div style="background:#f5f3ff;border:1px solid #ddd6fe;border-radius:6px;padding:10px 12px;font-size:11px;color:#6d28d9;margin-bottom:18px;">
+                {% for ln in note_lines %}<div>{{ ln }}</div>{% endfor %}
+            </div>
+            {% endif %}
+
             <div style="display:flex;gap:10px;flex-wrap:wrap;">
                 <a href="/receipt/{{ order.customer_token }}/{{ order.id }}" target="_blank" style="flex:1;text-align:center;padding:12px;background:#dc2626;color:white;text-decoration:none;border-radius:6px;font-weight:bold;">📄 查看真正的 PDF 收据</a>
                 <a href="/admin/order/whatsapp/{{ order.id }}" target="_blank" style="flex:1;text-align:center;padding:12px;background:#25d366;color:white;text-decoration:none;border-radius:6px;font-weight:bold;">💬 发送 WhatsApp</a>
                 <a href="/admin/orders" style="padding:12px 15px;background:#4f46e5;color:white;text-decoration:none;border-radius:6px;font-weight:bold;">返回</a>
             </div>
         </div>
-    """, order=order, items=items, summary=summary)
+    """, order=order, items=items, summary=summary, note_lines=note_lines)
 
 @app.route("/admin/order/void/<int:id>")
 @admin_required
@@ -2869,6 +3792,24 @@ def void_order(id):
                 
             cursor.execute("UPDATE customers SET credits = %s WHERE id = %s", (max(0.0, current_credits), cust_id))
             cursor.execute("UPDATE orders SET status = 'VOID' WHERE id = %s", (id,))
+
+            # 这一单用掉的有效期 Credit：按原来的券退回去（已经过期的券，退回的钱留在不过期的储值里，不让顾客吃亏）
+            today_str = today_my().strftime("%Y-%m-%d")
+            cursor.execute("""
+                SELECT u.lot_id, u.amount, l.expires_at FROM credit_lot_usage u
+                JOIN credit_lots l ON l.id = u.lot_id WHERE u.order_id = %s
+            """, (id,))
+            for u in cursor.fetchall():
+                if u["expires_at"] is None or u["expires_at"] >= today_str:
+                    cursor.execute("UPDATE credit_lots SET remaining = remaining + %s WHERE id = %s", (u["amount"], u["lot_id"]))
+            cursor.execute("DELETE FROM credit_lot_usage WHERE order_id = %s", (id,))
+            # 这一单买套餐产生的有效期储值券作废
+            cursor.execute("UPDATE credit_lots SET remaining = 0 WHERE order_id = %s", (id,))
+            # 如果这是某位朋友的「首单」，作废后推荐奖励也收回
+            cursor.execute("SELECT id FROM referrals WHERE first_order_id = %s AND status = 'REWARDED'", (id,))
+            rrow = cursor.fetchone()
+            if rrow:
+                revoke_referral(cursor, rrow["id"], "朋友的首单已作废")
             conn.commit()
         
     return redirect(url_for("admin_orders"))
@@ -2892,6 +3833,16 @@ def admin_reports():
                 GROUP BY LEFT(created_at, 10)
             """, (range_start,))
             day_map = {row["day_str"]: row for row in cursor.fetchall()}
+            # 其中用掉的「赠送 / 推荐奖励 Credit」= 推荐活动的真实成本
+            cursor.execute("""
+                SELECT LEFT(o.created_at, 10) AS day_str, SUM(u.amount) AS amt
+                FROM credit_lot_usage u
+                JOIN credit_lots l ON l.id = u.lot_id
+                JOIN orders o ON o.id = u.order_id
+                WHERE o.status = 'NORMAL' AND l.kind IN ('R20', 'B5', 'B20', 'gift') AND o.created_at >= %s
+                GROUP BY LEFT(o.created_at, 10)
+            """, (range_start,))
+            gift_map = {r["day_str"]: float(r["amt"] or 0) for r in cursor.fetchall()}
             for i in range(90):
                 d = now_dt - timedelta(days=i)
                 d_str = d.strftime("%Y-%m-%d")
@@ -2899,7 +3850,7 @@ def admin_reports():
                 cnt = row["cnt"] if row and row["cnt"] else 0
                 received = row["received"] if row and row["received"] else 0.0
                 credit_used = row["credit_used"] if row and row["credit_used"] else 0.0
-                days_data.append({"date_str": d_str, "count": cnt, "received": received, "credit_used": credit_used})
+                days_data.append({"date_str": d_str, "count": cnt, "received": received, "credit_used": credit_used, "gift_used": gift_map.get(d_str, 0.0)})
 
     # 按月份分组，每个月一个可折叠区块，带当月小计
     month_groups = []
@@ -2907,7 +3858,7 @@ def admin_reports():
     for d in days_data:
         month_key = d["date_str"][:7]
         if month_key not in month_lookup:
-            group = {"month": month_key, "days": [], "received": 0.0, "credit_used": 0.0, "count": 0}
+            group = {"month": month_key, "days": [], "received": 0.0, "credit_used": 0.0, "gift_used": 0.0, "count": 0}
             month_lookup[month_key] = group
             month_groups.append(group)
         g = month_lookup[month_key]
@@ -2915,6 +3866,7 @@ def admin_reports():
         g["received"] += d["received"]
         g["credit_used"] += d["credit_used"]
         g["count"] += d["count"]
+        g["gift_used"] += d["gift_used"]
 
     return render_template_string(LAYOUT_TEMPLATE.replace("{% block content %}{% endblock %}", """
         <div class="bg-white p-6 rounded shadow space-y-3">
@@ -2924,7 +3876,7 @@ def admin_reports():
             <details class="border border-gray-100 rounded-xl overflow-hidden" {% if loop.first %}open{% endif %}>
                 <summary class="cursor-pointer bg-gray-50 px-4 py-3 flex flex-wrap justify-between items-center gap-2 font-bold text-gray-800 hover:bg-gray-100">
                     <span>{{ g.month }}</span>
-                    <span class="text-sm font-normal text-gray-500">{{ g.count }} 单 · 实收 <span class="text-green-600 font-bold">RM {{ "%.2f"|format(g.received) }}</span> · <span class="text-purple-600 font-bold">💎 Credit 扣款 RM {{ "%.2f"|format(g.credit_used) }}</span></span>
+                    <span class="text-sm font-normal text-gray-500">{{ g.count }} 单 · 实收 <span class="text-green-600 font-bold">RM {{ "%.2f"|format(g.received) }}</span> · <span class="text-purple-600 font-bold">💎 Credit 扣款 RM {{ "%.2f"|format(g.credit_used) }}</span> <span class="text-xs text-gray-400">（其中赠送 Credit RM {{ "%.2f"|format(g.gift_used) }}）</span></span>
                 </summary>
                 <table class="w-full text-left border-collapse">
                     <thead>
@@ -2933,6 +3885,7 @@ def admin_reports():
                             <th class="p-2">完成订单数</th>
                             <th class="p-2">实收 (RM)</th>
                             <th class="p-2">💎 Credit 扣款 (RM)</th>
+                            <th class="p-2">其中：赠送 Credit（推荐成本）</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -2942,6 +3895,7 @@ def admin_reports():
                             <td class="p-2">{{ d.count }} 单</td>
                             <td class="p-2 font-bold text-green-600">RM {{ "%.2f"|format(d.received) }}</td>
                             <td class="p-2 font-bold text-purple-600">RM {{ "%.2f"|format(d.credit_used) }}</td>
+                            <td class="p-2 text-gray-500">RM {{ "%.2f"|format(d.gift_used) }}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -3115,6 +4069,7 @@ def admin_payroll_print():
 @app.route("/admin/pos")
 @admin_required
 def admin_pos():
+    sweep_and_commit()
     prefill_customer_id = request.args.get("customer_id", type=int)
     with get_db() as conn:
         with conn.cursor() as cursor:
@@ -3244,6 +4199,10 @@ def admin_pos():
                     <div class="mb-4">
                         <label class="block text-xs font-semibold text-gray-500 mb-1">备注 (会显示在单据上，选填)</label>
                         <input type="text" name="remark" oninput="savePosState()" placeholder="例如: 顾客要求下次换用敏感肌染发剂" class="w-full border border-gray-200 rounded-lg p-2 text-sm">
+                    </div>
+                    <div class="mb-4">
+                        <label class="block text-xs font-semibold text-gray-500 mb-1">推荐人邀请码或电话（选填，朋友介绍来的新客才填）</label>
+                        <input type="text" name="referrer_input" placeholder="例如: SARA7K2X 或 推荐人电话" class="w-full border border-gray-200 rounded-lg p-2 text-sm">
                     </div>
                     <button class="w-full bg-green-600 text-white font-bold py-3 rounded-xl hover:bg-green-700 shadow-sm">完成收款与记账</button>
                 </form>
@@ -3735,6 +4694,7 @@ def checkout():
         phone = request.form.get("customer_phone_input") or request.form.get("customer_phone")
         pay_method = request.form.get("payment_method")
         remark = (request.form.get("remark") or "").strip()
+        referrer_input = (request.form.get("referrer_input") or "").strip()
         subtotal = sum(item["price"] for item in cart_data)
         discount_type = request.form.get("discount_type", "percent")
         discount_value = float(request.form.get("discount_value", 0) or 0)
@@ -3762,9 +4722,12 @@ def checkout():
         
         current_time_str = get_current_time()
         order_no = "INV" + datetime.now(MY_TZ).strftime("%Y%m%d%H%M%S")
+        ref_msgs = []
         
         with get_db() as conn:
             with conn.cursor() as cursor:
+                sweep_expired_credits(cursor)  # 先把已经过期的 Credit 清掉，余额才准
+                cfg = load_ref_settings(cursor)
                 cursor.execute("SELECT id, token, credits FROM customers WHERE phone = %s", (phone,))
                 cust = cursor.fetchone()
                 if cust:
@@ -3776,12 +4739,19 @@ def checkout():
                     cursor.execute("INSERT INTO customers (name, phone, token, credits) VALUES (%s, %s, %s, 0.0) RETURNING id", (name, phone, cust_token))
                     cust_id = cursor.fetchone()["id"]
                     current_credits = 0.0
-                
+
+                # 新客由朋友推荐：必须在这一单入账之前记录推荐人（只有还没付过款的新客才算）
+                if referrer_input:
+                    ok, msg = link_referral(cursor, cust_id, referrer_input, cfg)
+                    ref_msgs.append(("✅ " if ok else "⚠️ ") + msg)
+
+                topup_credits = []
                 for item in cart_data:
                     cursor.execute("SELECT credit_value, category_type, stock_qty FROM services WHERE name = %s", (item["name"],))
                     srv = cursor.fetchone()
                     if srv and srv["credit_value"] > 0:
                         current_credits += srv["credit_value"]
+                        topup_credits.append(srv["credit_value"])
                         cursor.execute("UPDATE customers SET credits = %s WHERE id = %s", (current_credits, cust_id))
                     # 零售产品每卖出一件自动扣一次库存（库存不会扣成负数）
                     if srv and srv["category_type"] == "Products" and srv["stock_qty"] is not None:
@@ -3795,6 +4765,20 @@ def checkout():
                     
                 cursor.execute("INSERT INTO orders (order_no, customer_id, total_amount, payment_details, status, created_at, discount_percent, discount_type, discount_amount, remark) VALUES (%s, %s, %s, %s, 'NORMAL', %s, %s, %s, %s, %s) RETURNING id", (order_no, cust_id, total, pay_method, current_time_str, discount_percent_stored, discount_type, discount_amount, remark))
                 order_id = cursor.fetchone()["id"]
+
+                # 后台设置了「顾客充值 Credit 有效期」时，这次充值产生的 Credit 带到期日
+                topup_months = cfg_int(cfg, "topup_valid_months")
+                if topup_months > 0:
+                    topup_exp = add_months(today_my(), topup_months).strftime("%Y-%m-%d")
+                    for cv in topup_credits:
+                        cursor.execute("""
+                            INSERT INTO credit_lots (customer_id, amount, remaining, kind, reason, created_at, expires_at, order_id)
+                            VALUES (%s, %s, %s, 'topup', %s, %s, %s, %s)
+                        """, (cust_id, cv, cv, "Top-up credit", current_time_str, topup_exp, order_id))
+
+                # 用储值付款：优先用快到期的 Credit，并记录每张券用了多少
+                if pay_method == "Credit Balance Deduct":
+                    allocate_credit_to_lots(cursor, cust_id, order_id, total)
                 
                 for item in cart_data:
                     collaborators = item.get("collaborators", [])
@@ -3805,7 +4789,7 @@ def checkout():
                     total_item_commission = sum(float(c.get("commission", 0) or 0) for c in collaborators)
                     primary_staff = ", ".join(c["staff"] for c in collaborators if c.get("staff")) if collaborators else ""
 
-                    # 单项目折扣：记下原价和折扣金额，单据上才能显示「这个项目原价多少、折了多少」
+                    # 单项目折扣/调价：记下原价和差额，单据上才能显示「这个项目原价多少、折了多少/调了多少」
                     orig_price = float(item.get("original_price") or item["price"])
                     item_discount = round(orig_price - float(item["price"]), 2)  # 正数=比原价少收(折扣/Deposit)，负数=比原价多收
                     price_adjusted = bool(item.get("price_adjusted"))
@@ -3823,8 +4807,13 @@ def checkout():
                             INSERT INTO order_item_staff (order_item_id, staff_name, commission_amount)
                             VALUES (%s, %s, %s)
                         """, (order_item_id, c["staff"], float(c.get("commission", 0) or 0)))
+
+                # 邀请码（消费过的顾客自动有）+ 推荐奖励（朋友首单付款后给推荐人发 Credit，并检查 5 位 / 20 位里程碑）
+                ensure_referral_code(cursor, cust_id)
+                ref_msgs += process_referral_after_order(cursor, cust_id, order_id, total, pay_method, cfg)
                 conn.commit()
-                
+
+        ref_msgs_html = "".join(f'<p style="color:#7c3aed;font-size:13px;margin:4px 0;">{escape(m)}</p>' for m in ref_msgs)
         return f"""
             <div style="max-width:500px;margin:50px auto;padding:20px;border:1px solid #ccc;font-family:sans-serif;border-radius:8px;background:#fff;">
                 <h2 style="color:green;">收银成功凭证</h2>
@@ -3833,6 +4822,7 @@ def checkout():
                 <p><strong>时间：</strong> {current_time_str}</p>
                 <p><strong>顾客：</strong> {name} ({phone})</p>
                 <p><strong>金额：</strong> RM {total:.2f} ({pay_method})</p>
+                {ref_msgs_html}
                 <div style="margin-top:20px;display:flex;gap:10px;">
                     <a href="/admin/order/invoice/{order_id}" style="padding:10px 15px;background:#4f46e5;color:white;text-decoration:none;border-radius:6px;font-weight:bold;">📥 查看并下载收据</a>
                     <a href="/admin/order/whatsapp/{order_id}" target="_blank" style="padding:10px 15px;background:#25d366;color:white;text-decoration:none;border-radius:6px;font-weight:bold;">💬 发送 WhatsApp 单据</a>
@@ -3871,7 +4861,12 @@ BOOKING_CALENDAR_TEMPLATE = """
         <div class="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm font-semibold">⚠️ {{ error }}</div>
         {% endif %}
 
+        {% if ref_name %}
+        <div class="mb-4 p-3 bg-purple-50 border border-purple-100 text-purple-700 rounded-lg text-sm font-semibold">🎁 {{ ref_name }} invited you to Dew Hair Salon — welcome!</div>
+        {% endif %}
+
         <form action="/book" method="POST" id="bookingForm" class="space-y-5">
+            <input type="hidden" name="ref_code" value="{{ ref_code or '' }}">
 
             <!-- Step 1: Service -->
             <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-5">
@@ -4077,8 +5072,19 @@ def index():
         timeslots.append(st.strftime("%H:%M"))
         st += timedelta(minutes=slot_interval_min)
         
+    ref_code = (request.args.get("ref") or session.get("ref_code") or "").strip().upper()
+    ref_name = None
+    if ref_code:
+        with get_db() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT name FROM customers WHERE referral_code = %s", (ref_code,))
+                rrow = cursor.fetchone()
+        if rrow:
+            ref_name = (rrow["name"] or "").split(" ")[0] or None
+        else:
+            ref_code = ""
     error = request.args.get("error")
-    return render_template_string(BOOKING_CALENDAR_TEMPLATE, services=services, stylists=stylists, date_strip=date_strip, selected_date=selected_date, today_str=today_str, open_time=open_time_str, close_time=close_time_str, timeslots=timeslots, error=error, max_date=max_date_str, booking_categories=booking_categories)
+    return render_template_string(BOOKING_CALENDAR_TEMPLATE, services=services, stylists=stylists, date_strip=date_strip, selected_date=selected_date, today_str=today_str, open_time=open_time_str, close_time=close_time_str, timeslots=timeslots, error=error, max_date=max_date_str, booking_categories=booking_categories, ref_code=ref_code, ref_name=ref_name)
 
 @app.route("/book", methods=["POST"])
 def book_appointment():
@@ -4135,6 +5141,9 @@ def book_appointment():
                 cust_id = cust["id"]
                 cust_token = cust["token"]
                 
+            ref_code_form = (request.form.get("ref_code") or session.get("ref_code") or "").strip()
+            if ref_code_form:
+                link_referral(cursor, cust_id, ref_code_form)  # 只有新客才会记录；老客 / 无效邀请码会被自动忽略
             cursor.execute("INSERT INTO appointments (customer_id, service_id, stylist, start_time, end_time) VALUES (%s, %s, %s, %s, %s) RETURNING id", (cust_id, service_id, stylist, start_str, end_str))
             app_id = cursor.fetchone()["id"]
             conn.commit()
@@ -4146,6 +5155,7 @@ def book_appointment():
 
 @app.route("/customer/<token>")
 def customer_portal(token):
+    sweep_and_commit()
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute("SELECT * FROM customers WHERE token = %s", (token,))
@@ -4165,6 +5175,22 @@ def customer_portal(token):
                 WHERE o.customer_id = %s ORDER BY o.created_at DESC
             """, (cust["id"],))
             orders = cursor.fetchall()
+
+            # 即将过期的 Credit + 邀请朋友（只有消费过的顾客才有邀请码）
+            cfg = load_ref_settings(cursor)
+            ensure_referral_code(cursor, cust["id"])
+            cursor.execute("""
+                SELECT remaining, expires_at FROM credit_lots
+                WHERE customer_id = %s AND remaining > 0.004 AND expires_at IS NOT NULL
+                ORDER BY expires_at ASC, id ASC
+            """, (cust["id"],))
+            expiring_lots = cursor.fetchall()
+            ref = referral_overview(cursor, cust["id"], cfg)
+            conn.commit()
+
+    ref_link = (request.host_url.rstrip('/') + "/r/" + ref["code"]) if ref["code"] else ""
+    share_text = f"Hi! I love Dew Hair Salon 💇 Book through my link: {ref_link}" if ref_link else ""
+    wa_share_url = "https://api.whatsapp.com/send?text=" + urllib.parse.quote(share_text) if ref_link else ""
             
     return render_template_string("""
         <!DOCTYPE html>
@@ -4180,16 +5206,56 @@ def customer_portal(token):
         </head>
         <body class="bg-gray-50 min-h-screen p-4 md:p-8">
             <div class="max-w-2xl mx-auto space-y-5">
-                <div class="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 flex justify-between items-center">
-                    <div>
-                        <h1 class="text-xl font-extrabold text-gray-900">✨ Welcome, {{ cust.name }}</h1>
-                        <p class="text-sm text-gray-400">{{ cust.phone }}</p>
+                <div class="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
+                    <div class="flex justify-between items-center">
+                        <div>
+                            <h1 class="text-xl font-extrabold text-gray-900">✨ Welcome, {{ cust.name }}</h1>
+                            <p class="text-sm text-gray-400">{{ cust.phone }}</p>
+                        </div>
+                        <div class="text-right">
+                            <div class="text-xs text-gray-400">Credit Balance</div>
+                            <div class="text-xl font-bold text-green-600">RM {{ "%.2f"|format(cust.credits) }}</div>
+                        </div>
                     </div>
-                    <div class="text-right">
-                        <div class="text-xs text-gray-400">Credit Balance</div>
-                        <div class="text-xl font-bold text-green-600">RM {{ "%.2f"|format(cust.credits) }}</div>
+                    {% if expiring_lots %}
+                    <div class="mt-4 pt-3 border-t border-gray-100 space-y-1">
+                        {% for l in expiring_lots %}
+                        <div class="text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-1.5">⏰ RM {{ "%.2f"|format(l.remaining) }} of your Credit expires on <b>{{ l.expires_at }}</b></div>
+                        {% endfor %}
                     </div>
+                    {% endif %}
                 </div>
+
+                {% if ref.enabled %}
+                <div class="bg-white p-6 rounded-2xl shadow-sm border border-purple-100">
+                    <h2 class="font-bold text-gray-900 mb-1">🎁 Refer a Friend</h2>
+                    {% if ref.code %}
+                    <p class="text-xs text-gray-500 mb-3">Earn <b>RM{{ "%g"|format(ref.reward_amt) }} Credit</b> (valid {{ ref.reward_months }} months) when your friend makes their 1st payment.</p>
+                    <div class="flex gap-2 mb-3">
+                        <input id="refLink" type="text" readonly value="{{ ref_link }}" class="flex-grow border border-gray-200 rounded-lg px-3 py-2 text-xs text-gray-600 bg-gray-50">
+                        <button type="button" onclick="copyRefLink()" id="copyBtn" class="bg-gray-100 text-gray-700 px-3 py-2 rounded-lg text-xs font-bold hover:bg-gray-200">Copy</button>
+                    </div>
+                    <a href="{{ wa_share_url }}" target="_blank" class="block text-center bg-green-600 text-white font-bold py-2.5 rounded-xl text-sm hover:bg-green-700 mb-4">💬 Share on WhatsApp</a>
+
+                    <div class="bg-purple-50 rounded-xl p-4 text-xs text-gray-700 space-y-2">
+                        <div class="font-bold text-purple-800 text-sm">Your progress</div>
+                        <div>Friends joined: <b>{{ ref.joined }}</b>{% if ref.pending %} · {{ ref.pending }} waiting for their 1st visit{% endif %}</div>
+                        <div>🏆 {{ ref.need5 }} friends spending RM{{ "%g"|format(ref.min5) }}+: <b>{{ ref.q5 }}/{{ ref.need5 }}</b> → extra RM{{ "%g"|format(ref.amt5) }}</div>
+                        <div>🏆 {{ ref.need20 }} friends spending RM{{ "%g"|format(ref.min20) }}+: <b>{{ ref.q20 }}/{{ ref.need20 }}</b> → extra RM{{ "%g"|format(ref.amt20) }}</div>
+                        {% if ref.cycle_end %}<div class="text-gray-400">Progress resets on {{ ref.cycle_end }}</div>{% endif %}
+                    </div>
+                    {% if ref.friends %}
+                    <div class="mt-3 space-y-1">
+                        {% for f in ref.friends %}
+                        <div class="flex justify-between text-xs text-gray-600"><span>{{ f.masked }}</span><span>{% if f.status == 'REWARDED' %}✅ Joined{% elif f.status == 'PENDING' %}⏳ Waiting for 1st visit{% else %}—{% endif %}</span></div>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
+                    {% else %}
+                    <p class="text-sm text-gray-500">Your personal invite link will appear here after your first visit. Refer friends and earn Credit! 💚</p>
+                    {% endif %}
+                </div>
+                {% endif %}
 
                 <div class="bg-white p-6 rounded-2xl shadow-sm border border-gray-100">
                     <h2 class="font-bold text-gray-900 mb-3">📅 My Appointments</h2>
@@ -4239,9 +5305,20 @@ def customer_portal(token):
                     </table>
                 </div>
             </div>
+            <script>
+                function copyRefLink() {
+                    const el = document.getElementById('refLink');
+                    el.select();
+                    try { navigator.clipboard.writeText(el.value); } catch (e) { document.execCommand('copy'); }
+                    const b = document.getElementById('copyBtn');
+                    b.innerText = 'Copied ✓';
+                    setTimeout(() => { b.innerText = 'Copy'; }, 1500);
+                }
+            </script>
         </body>
         </html>
-    """, cust=cust, appointments=appointments, orders=orders, now_str=datetime.now(MY_TZ).strftime("%Y-%m-%d %H:%M"), token=token)
+    """, cust=cust, appointments=appointments, orders=orders, now_str=datetime.now(MY_TZ).strftime("%Y-%m-%d %H:%M"), token=token,
+       expiring_lots=expiring_lots, ref=ref, ref_link=ref_link, wa_share_url=wa_share_url)
 
 @app.route("/appointment/cancel/<token>/<int:appointment_id>")
 def customer_cancel_appointment(token, appointment_id):
